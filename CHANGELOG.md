@@ -4,6 +4,9 @@ All notable changes to Orkivo are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+### Fixed
+- Linux: notification sounds were silent because WebKitGTK cannot play audio files served from inside the app; they now play from an inlined copy.
+
 ## [0.3.3] - 2026-12-11
 
 ### Fixed
