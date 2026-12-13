@@ -335,6 +335,8 @@ beforeEach(() => {
         return { id: "c1", provider: "claudeCode", accountId: null, model: (args as { model: string }).model, folder: "/data/chats/files/c1", title: "What is the budget?", session: "s1", updatedAt: 3, messages: [] };
       case "chat_set_mcp_off":
         return { id: "c1", provider: "claudeCode", accountId: null, model: "", mcpOff: (args as { off: boolean }).off, folder: "/data/chats/files/c1", title: "What is the budget?", session: "s1", updatedAt: 3, messages: [] };
+      case "open_link":
+        return null;
       case "notify_away":
         return !document.hasFocus();
       case "chat_pick_files":
@@ -1599,4 +1601,16 @@ test("a chat asking for approval in the background notifies the system, and a cl
   await act(() => emit("notification-open", "chat:c1"));
   expect(await screen.findByRole("region", { name: /^Chat:/ })).toBeVisible();
   vi.mocked(document.hasFocus).mockRestore();
+});
+
+test("a click on a web link opens it in the default browser", async () => {
+  render(<App />);
+  const link = document.createElement("a");
+  link.href = "https://example.com/a?b=1";
+  link.target = "_blank";
+  link.innerHTML = "<b>docs</b>";
+  document.body.append(link);
+  expect(fireEvent.click(link.firstElementChild!)).toBe(false);
+  link.remove();
+  await waitFor(() => expect(calls.find((c) => c.cmd === "open_link")?.args).toEqual({ url: "https://example.com/a?b=1" }));
 });

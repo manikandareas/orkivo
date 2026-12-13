@@ -168,6 +168,17 @@ export default function App() {
     setChatStart((c) => ({ folder: workspace.rootPath!, n: (c?.n ?? 0) + 1 }));
     setSection("Chats");
   };
+  // Every web link opens in the default browser, which also gets the focus.
+  useEffect(() => {
+    const open = (e: MouseEvent) => {
+      const link = e.target instanceof Element ? e.target.closest<HTMLAnchorElement>("a[target=_blank]") : null;
+      if (!link || e.defaultPrevented || !/^https?:$/.test(link.protocol)) return;
+      e.preventDefault();
+      void api.openLink(link.href).catch((error) => showError("Couldn't open the link", errorMessage(error)));
+    };
+    document.addEventListener("click", open);
+    return () => document.removeEventListener("click", open);
+  }, [showError]);
   // A click on a system notification opens what it was about.
   const openTarget = useRef<(target: string) => void>(() => {});
   useEffect(() => {

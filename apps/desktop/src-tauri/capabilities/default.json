@@ -1,10 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Main window: core defaults, and opening web links in the default browser; app commands are listed explicitly by the builder.",
+  "description": "Main window: core defaults only; app commands are listed explicitly by the builder.",
   "windows": ["main"],
-  "permissions": [
-    "core:default",
-    { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://*" }, { "url": "http://*" }] }
-  ]
+  "permissions": ["core:default"]
 }
