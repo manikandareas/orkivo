@@ -1,5 +1,6 @@
 //! Thin Tauri layer: typed commands over orkivo-core. No generic shell, argv or filesystem IPC:
 //! sessions launch only a confirmed provider executable in a stored workspace folder.
+mod notify;
 mod uninstall;
 mod updates;
 
@@ -2172,6 +2173,7 @@ fn with_commands<Rt: tauri::Runtime>(builder: tauri::Builder<Rt>) -> tauri::Buil
     builder.invoke_handler(tauri::generate_handler![
         updates::check_app_update,
         updates::open_app_releases,
+        notify::notify_away,
         uninstall::uninstall_info,
         uninstall::uninstall_app,
         open_sign_in_page,
@@ -2352,7 +2354,9 @@ pub fn run() {
         })
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
+            notify::listen(app.handle());
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let db = dir.join("orkivo.db");
