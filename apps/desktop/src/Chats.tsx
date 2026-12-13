@@ -9,6 +9,7 @@ import { FilePreview, Markdown } from "@/Markdown";
 import { api, type AgentQuestion, errorMessage, PROVIDERS, type Account, type ChatMsg, type ChatStep, type CliChat, type CliChatSummary, needsReconfirm, type ProviderKind } from "@/ipc";
 
 const OPEN_KEY = "orkivo.chats.open";
+const MCP_OFF_KEY = "orkivo.chats.mcpOff";
 const NEW = "new";
 const STEP_ICONS = { read: FileText, edit: PencilLine, search: Search, web: Globe, command: SquareTerminal, tool: Plug } as const;
 const pill = "h-8 max-w-56 truncate rounded-full border bg-background px-3 text-xs text-muted-foreground hover:text-foreground";
@@ -143,6 +144,8 @@ function Home({ initialFolder, visible, targets, recent, label, onOpen, onStart,
   }, [initialFolder]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  // Remembered for the next new chat.
+  const [mcpOff, setMcpOff] = useState(() => localStorage.getItem(MCP_OFF_KEY) === "1");
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
   const chosen = targets.find((t) => targetKey(t.target) === key)?.target ?? targets[0]?.target;
 
@@ -154,6 +157,7 @@ function Home({ initialFolder, visible, targets, recent, label, onOpen, onStart,
     setError("");
     try {
       const chat = await api.chatCreate(chosen.provider, chosen.accountId, model, folder);
+      if (mcpOff && chosen.provider === "claudeCode") await api.chatSetMcpOff(chat.id, true);
       onStart(chat.id, text, files);
       return true;
     } catch (failure) {
@@ -181,6 +185,7 @@ function Home({ initialFolder, visible, targets, recent, label, onOpen, onStart,
                 title={folder ?? "Required: the folder where the AI reads and saves files"} onClick={() => void pickFolder()}>
                 <FolderOpen aria-hidden className="mr-1 inline size-3.5" />{folder ? baseName(folder) : "Choose folder *"}
               </button>
+              {chosen?.provider === "claudeCode" && <McpToggle off={mcpOff} onChange={(off) => { setMcpOff(off); localStorage.setItem(MCP_OFF_KEY, off ? "1" : "0"); }} />}
             </>
           } />
         {error && <p role="alert" className="text-center text-sm text-destructive">{error}</p>}
@@ -212,6 +217,16 @@ function Home({ initialFolder, visible, targets, recent, label, onOpen, onStart,
       </div>
       <ConfirmDialog request={confirm} onCancel={() => setConfirm(null)} />
     </div>
+  );
+}
+
+/** Claude starts the account's MCP servers again for every message; turning them off makes replies start sooner. */
+function McpToggle({ off, disabled, onChange }: { off: boolean; disabled?: boolean; onChange: (off: boolean) => void }) {
+  return (
+    <button type="button" disabled={disabled} className={`${pill} disabled:opacity-50`} onClick={() => onChange(!off)}
+      title={off ? "MCP servers are off: replies start sooner, but the AI cannot use tools such as Databases" : "MCP servers start with every message. Turn them off for faster replies when you don't need tools such as Databases"}>
+      <Plug aria-hidden className="mr-1 inline size-3.5" />{off ? "MCP off" : "MCP on"}
+    </button>
   );
 }
 
@@ -415,7 +430,10 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
             switchNote="Switching starts a new conversation with that account; the AI gets a recap of this chat."
             onTarget={(t) => void api.chatSetAccount(id, t.provider, t.accountId).then(setChat, (err) => setError(errorMessage(err)))}
             onModel={(m) => void api.chatSetModel(id, m).then(setChat, (e) => setError(errorMessage(e)))} />}
-          footer={<><ProjectMemory chatId={id} provider={chat.provider} /><span className="truncate text-xs text-muted-foreground" title={chat.folder}><FolderOpen aria-hidden className="inline size-3" /> {baseName(chat.folder)}</span></>} />
+          footer={<><ProjectMemory chatId={id} provider={chat.provider} />
+            {chat.provider === "claudeCode" && <McpToggle off={!!chat.mcpOff} disabled={!!pending}
+              onChange={(off) => void api.chatSetMcpOff(id, off).then(setChat, (e) => setError(errorMessage(e)))} />}
+            <span className="truncate text-xs text-muted-foreground" title={chat.folder}><FolderOpen aria-hidden className="inline size-3" /> {baseName(chat.folder)}</span></>} />
       </div>
     </section>
   );

@@ -1484,6 +1484,20 @@ fn chat_set_model<Rt: tauri::Runtime>(
     Ok(cli_chat::set_model(&chats_dir(&app)?, &id, &model)?)
 }
 
+/// Whether the chat's next replies skip the account's MCP servers; refused while a reply is running.
+#[tauri::command]
+fn chat_set_mcp_off<Rt: tauri::Runtime>(
+    app: tauri::AppHandle<Rt>,
+    runs: State<'_, ChatRuns>,
+    id: String,
+    off: bool,
+) -> R<cli_chat::Chat> {
+    if runs.0.lock().unwrap().contains_key(&id) {
+        return Err(orkivo_core::Error::Conflict("Wait for the reply to finish.".into()).into());
+    }
+    Ok(cli_chat::set_mcp_off(&chats_dir(&app)?, &id, off)?)
+}
+
 /// Moves the chat to another account or provider (a new session there, see `set_target`).
 #[tauri::command]
 async fn chat_set_account<Rt: tauri::Runtime>(
@@ -2197,6 +2211,7 @@ fn with_commands<Rt: tauri::Runtime>(builder: tauri::Builder<Rt>) -> tauri::Buil
         chat_permission,
         chat_file_preview,
         chat_set_model,
+        chat_set_mcp_off,
         chat_set_account,
         chat_memory_get,
         chat_memory_set,

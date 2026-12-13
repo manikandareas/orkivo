@@ -332,6 +332,8 @@ beforeEach(() => {
         return { id: "c1", provider: (args as { provider: string }).provider, accountId: (args as { accountId: string | null }).accountId, model: "", folder: "/home/u/skills/tidy", title: "What is the budget?", session: null, updatedAt: 4, messages: [] };
       case "chat_set_model":
         return { id: "c1", provider: "claudeCode", accountId: null, model: (args as { model: string }).model, folder: "/data/chats/files/c1", title: "What is the budget?", session: "s1", updatedAt: 3, messages: [] };
+      case "chat_set_mcp_off":
+        return { id: "c1", provider: "claudeCode", accountId: null, model: "", mcpOff: (args as { off: boolean }).off, folder: "/data/chats/files/c1", title: "What is the budget?", session: "s1", updatedAt: 3, messages: [] };
       case "chat_pick_files":
         return ["/home/u/notes.txt"];
       case "chat_send": {
@@ -1444,6 +1446,12 @@ test("Chats: Claude Code default login is preselected; the first message starts 
   await waitFor(() => expect(calls.filter((c) => c.cmd === "list_models").length).toBe(asked + 1));
   await user.click(await screen.findByRole("menuitemradio", { name: /^sonnet/ }));
   expect(calls.find((c) => c.cmd === "chat_set_model")?.args).toEqual({ id: "c1", model: "sonnet" });
+  // MCP servers are on unless the user turns them off for this chat.
+  expect(calls.some((c) => c.cmd === "chat_set_mcp_off")).toBe(false);
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  await user.click(screen.getByRole("button", { name: "MCP on" }));
+  expect(await screen.findByRole("button", { name: "MCP off" })).toBeVisible();
+  expect(calls.find((c) => c.cmd === "chat_set_mcp_off")?.args).toEqual({ id: "c1", off: true });
   // The account can be switched in a running chat too, from the same menu, which says what switching does.
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   await user.click(chatPicker);

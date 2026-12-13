@@ -99,6 +99,9 @@ pub struct Chat {
     pub title: String,
     /// Provider session (Claude) or thread (Codex) id, set after the first reply.
     pub session: Option<String>,
+    /// Claude only: skip the account's MCP servers, which the CLI otherwise starts for every message.
+    #[serde(default)]
+    pub mcp_off: bool,
     /// Milliseconds since the Unix epoch.
     pub updated_at: u64,
     pub messages: Vec<Message>,
@@ -310,6 +313,14 @@ pub fn set_model(dir: &Path, id: &str, model: &str) -> Result<Chat> {
     Ok(chat)
 }
 
+/// Whether later replies skip the account's MCP servers.
+pub fn set_mcp_off(dir: &Path, id: &str, off: bool) -> Result<Chat> {
+    let mut chat = get(dir, id)?;
+    chat.mcp_off = off;
+    save(dir, &chat)?;
+    Ok(chat)
+}
+
 /// Switches the chat to another account (or provider). Sessions live in each account's own
 /// config folder, so the conversation restarts there; the next message carries a recap.
 pub fn set_target(
@@ -406,6 +417,7 @@ pub fn create(
         folder: plain_dir(&folder.to_string_lossy()).to_owned(),
         title: "New chat".into(),
         session: None,
+        mcp_off: false,
         updated_at: now_ms(),
         messages: vec![],
     };
@@ -464,6 +476,10 @@ pub fn args(chat: &Chat, extra_dir: Option<&str>, permission: Option<&str>) -> V
         .map(str::to_owned)
         .to_vec(),
     };
+    if chat.mcp_off && chat.provider == ProviderKind::ClaudeCode {
+        // Keeps only `--mcp-config`, i.e. the approval helper.
+        a.push("--strict-mcp-config".into());
+    }
     if !chat.model.is_empty() {
         a.extend(["--model".into(), chat.model.clone()]);
     }
@@ -1031,6 +1047,7 @@ mod tests {
             folder: "/data/chat".into(),
             title: "t".into(),
             session: session.map(Into::into),
+            mcp_off: false,
             updated_at: 0,
             messages: vec![],
         }
@@ -1052,6 +1069,28 @@ mod tests {
         codex.folder = r"\\?\C:\work".into();
         fix_folder(&mut codex);
         assert_eq!(codex.session.as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn mcp_off_is_saved_and_only_changes_claude() {
+        let dir = tempfile::tempdir().unwrap();
+        let strict = |c: &Chat| args(c, None, Some("{}")).contains(&"--strict-mcp-config".into());
+        for (provider, expected) in [
+            (ProviderKind::ClaudeCode, true),
+            (ProviderKind::Codex, false),
+        ] {
+            let c = chat(provider, None, "");
+            assert!(!strict(&c));
+            save(dir.path(), &c).unwrap();
+            set_mcp_off(dir.path(), &c.id, true).unwrap();
+            let off = get(dir.path(), &c.id).unwrap();
+            assert!(off.mcp_off);
+            assert_eq!(strict(&off), expected);
+        }
+        // Chats saved before this setting keep their servers.
+        let mut old = serde_json::to_value(chat(ProviderKind::ClaudeCode, None, "")).unwrap();
+        old.as_object_mut().unwrap().remove("mcpOff");
+        assert!(!serde_json::from_value::<Chat>(old).unwrap().mcp_off);
     }
 
     #[test]
