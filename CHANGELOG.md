@@ -4,6 +4,8 @@ All notable changes to Orkivo are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-13
+
 ### Added
 - Chats: while a Claude reply waits, the progress line says whether Claude Code is still starting or is trying a failed request again. A reply that took 15 seconds or more to begin shows where the time went, and MCP servers that were not connected.
 
