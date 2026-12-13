@@ -6,6 +6,7 @@ All notable changes to Orkivo are listed here. The format follows [Keep a Change
 
 ### Fixed
 - Linux: notification sounds were silent because WebKitGTK cannot play audio files served from inside the app; they now play from an inlined copy.
+- Windows: chats with a Claude Code installed through npm (`claude.cmd`) could run in `C:\Windows` instead of the chat's folder, because the folder was passed as `\\?\C:\…`, which cmd.exe refuses. Existing chats continue in a new session with a recap.
 
 ## [0.3.3] - 2026-12-11
 

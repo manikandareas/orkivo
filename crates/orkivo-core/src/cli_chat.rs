@@ -354,10 +354,31 @@ fn recap(messages: &[Message]) -> Option<String> {
     (!lines.is_empty()).then(|| {
         lines.reverse();
         format!(
-            "Earlier conversation in this chat (continued with another account, so you have no memory of it):\n\n{}\n\n---\n\n",
+            "Earlier conversation in this chat (continued in a new session, so you have no memory of it):\n\n{}\n\n---\n\n",
             lines.join("\n\n")
         )
     })
+}
+
+/// `\\?\C:\x` as `C:\x`. Windows canonical paths carry that prefix, and cmd.exe (which runs a `.cmd`
+/// CLI) refuses it as the current folder and silently works in `C:\Windows` instead.
+fn plain_dir(path: &str) -> &str {
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,
+        _ => path,
+    }
+}
+
+/// Chats saved before `plain_dir` existed: fix the folder. Claude finds a session by the folder it
+/// ran in, which changes here, so the next message starts a new one with a recap.
+fn fix_folder(chat: &mut Chat) {
+    let plain = plain_dir(&chat.folder);
+    if plain != chat.folder {
+        chat.folder = plain.to_owned();
+        if chat.provider == ProviderKind::ClaudeCode {
+            chat.session = None;
+        }
+    }
 }
 
 pub fn create(
@@ -382,7 +403,7 @@ pub fn create(
         provider,
         account_id,
         model: check_model(model.trim())?.to_owned(),
-        folder: folder.to_string_lossy().into_owned(),
+        folder: plain_dir(&folder.to_string_lossy()).to_owned(),
         title: "New chat".into(),
         session: None,
         updated_at: now_ms(),
@@ -683,6 +704,7 @@ pub async fn send(
         ));
     }
     let mut chat = get(dir, id)?;
+    fix_folder(&mut chat);
     validate_dir(&chat.folder)?;
     // A missing or replaced CLI fails here with its code, before the message is stored.
     cli_command(store, chat.provider, home).await?;
@@ -1012,6 +1034,24 @@ mod tests {
             updated_at: 0,
             messages: vec![],
         }
+    }
+
+    #[test]
+    fn windows_verbatim_folders_become_plain_and_restart_claude_sessions() {
+        assert_eq!(plain_dir(r"\\?\C:\Users\a"), r"C:\Users\a");
+        for same in [r"C:\a", r"\\?\UNC\srv\share", "/home/a"] {
+            assert_eq!(plain_dir(same), same);
+        }
+        let mut old = chat(ProviderKind::ClaudeCode, Some("s1"), "");
+        fix_folder(&mut old);
+        assert_eq!(old.session.as_deref(), Some("s1")); // nothing to fix, session kept
+        old.folder = r"\\?\C:\work".into();
+        fix_folder(&mut old);
+        assert_eq!((old.folder.as_str(), old.session), (r"C:\work", None));
+        let mut codex = chat(ProviderKind::Codex, Some("t1"), "");
+        codex.folder = r"\\?\C:\work".into();
+        fix_folder(&mut codex);
+        assert_eq!(codex.session.as_deref(), Some("t1"));
     }
 
     #[test]
