@@ -1,5 +1,6 @@
 //! Thin Tauri layer: typed commands over orkivo-core. No generic shell, argv or filesystem IPC:
 //! sessions launch only a confirmed provider executable in a stored workspace folder.
+mod links;
 mod notify;
 mod uninstall;
 mod updates;
@@ -2173,6 +2174,7 @@ fn with_commands<Rt: tauri::Runtime>(builder: tauri::Builder<Rt>) -> tauri::Buil
     builder.invoke_handler(tauri::generate_handler![
         updates::check_app_update,
         updates::open_app_releases,
+        links::open_link,
         notify::notify_away,
         uninstall::uninstall_info,
         uninstall::uninstall_app,

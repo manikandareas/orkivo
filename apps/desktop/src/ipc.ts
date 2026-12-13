@@ -411,6 +411,7 @@ export const api = {
   },
   providerLoginInput: (kind: ProviderKind, text: string) => invoke<void>("provider_login_input", { kind, text }),
   /** Opens a provider sign-in link (https, provider site only) in the default browser. */
+  openLink: (url: string) => invoke<void>("open_link", { url }),
   openSignInPage: (url: string) => invoke<void>("open_sign_in_page", { url }),
   /** Stops the install or sign-in running for `kind`. */
   setupCancel: (kind: ProviderKind) => invoke<void>("setup_cancel", { kind }),

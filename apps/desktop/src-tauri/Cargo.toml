@@ -28,6 +28,10 @@ tauri-plugin-notification = "2.8.1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 semver = "1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The version Tauri uses; asks the desktop to let the browser take the focus (links.rs).
+gtk = "0.19"
+
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
 tempfile = "3"
