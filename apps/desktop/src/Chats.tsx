@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { ConfirmDialog, Dialog, DialogContent, type ConfirmRequest } from "@/components/ui/dialog";
 import { ConfirmAgain, ModelPicker } from "@/ModelSelect";
 import { FilePreview, Markdown } from "@/Markdown";
-import { api, type AgentQuestion, errorMessage, PROVIDERS, type Account, type ChatMsg, type ChatStep, type CliChat, type CliChatSummary, needsReconfirm, type ProviderKind } from "@/ipc";
+import { api, type AgentQuestion, errorMessage, PROVIDERS, type Account, type ChatMsg, type ChatStep, type ChatWait, type CliChat, type CliChatSummary, needsReconfirm, type ProviderKind } from "@/ipc";
 
 const OPEN_KEY = "orkivo.chats.open";
 const MCP_OFF_KEY = "orkivo.chats.mcpOff";
@@ -16,7 +16,7 @@ const pill = "h-8 max-w-56 truncate rounded-full border bg-background px-3 text-
 
 type Target = { provider: ProviderKind; accountId: string | null };
 type Ask = { id: string; tool: string; step: ChatStep; detail: string; questions?: AgentQuestion[]; answer?: "allow" | "session" | "deny"; answers?: Record<string, string> };
-type Pending = ChatMsg & { asks: Ask[] };
+type Pending = ChatMsg & { asks: Ask[]; waiting?: string | null };
 const targetKey = (t: Target) => `${t.provider}/${t.accountId ?? ""}`;
 const baseName = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 
@@ -346,13 +346,14 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
     let failed = false;
     try {
       const saved = await api.chatSend(id, text, files, (ev) => {
-        if (ev.kind !== "text" && ev.kind !== "step" && (!allowed.current.has(ev.tool) || ev.questions)) {
+        if (ev.kind === "permission" && (!allowed.current.has(ev.tool) || ev.questions)) {
           parent.current.onAsk?.(parent.current.visible && document.hasFocus());
         }
         setPending((p) => {
         if (!p) return p;
         if (ev.kind === "text") return { ...p, text: p.text + ev.text };
         if (ev.kind === "step") return { ...p, steps: [...p.steps, ev.step] };
+        if (ev.kind === "waiting") return { ...p, waiting: ev.text };
         // "Allow in this session" answers later requests for the same tool by itself (never questions).
         if (allowed.current.has(ev.tool) && !ev.questions) {
           void api.chatPermission(ev.id, true).catch(() => {});
@@ -414,7 +415,7 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
         <div className="flex flex-col gap-6 px-4 py-6">
           {messages.length === 0 && !pending && <p className="py-16 text-center text-muted-foreground">Ask anything. Press Enter to send, Shift+Enter for a new line.</p>}
           {messages.map((m, i) => <Bubble key={i} message={m} />)}
-          {pending && <Bubble message={pending} streaming asks={pending.asks} onAnswer={answer} />}
+          {pending && <Bubble message={pending} waiting={pending.waiting} streaming asks={pending.asks} onAnswer={answer} />}
           <div ref={end} />
         </div>
         </FilePreview.Provider>
@@ -439,8 +440,9 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
   );
 }
 
-function Bubble({ message, streaming = false, asks = [], onAnswer }: {
+function Bubble({ message, waiting, streaming = false, asks = [], onAnswer }: {
   message: ChatMsg;
+  waiting?: string | null;
   streaming?: boolean;
   asks?: Ask[];
   onAnswer?: (ask: Ask, choice: NonNullable<Ask["answer"]>, answers?: Record<string, string>) => void;
@@ -475,7 +477,8 @@ function Bubble({ message, streaming = false, asks = [], onAnswer }: {
         </div>
       ))}
       {message.text && <div><Markdown text={message.text} /></div>}
-      {streaming && asks.every((a) => a.answer !== undefined) && <Working />}
+      {streaming && asks.every((a) => a.answer !== undefined) && <Working label={waiting} />}
+      {message.wait && <SlowReply wait={message.wait} />}
       {message.error && <p role="alert" className="text-sm text-destructive">{message.error}</p>}
     </article>
   );
@@ -570,8 +573,23 @@ function Questions({ ask, onAnswer }: { ask: Ask; onAnswer?: (ask: Ask, choice: 
 
 const VERBS = ["Thinking", "Pondering", "Musing", "Brewing", "Noodling", "Crafting", "Mulling", "Tinkering", "Percolating", "Conjuring"];
 
+const SLOW_MS = 15_000;
+const duration = (ms: number) => { const s = Math.round(ms / 1000); return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`; };
+
+/** Where the time went, under a reply that took long to begin. */
+function SlowReply({ wait }: { wait: ChatWait }) {
+  if (wait.startMs + wait.modelMs < SLOW_MS) return null;
+  return (
+    <p className="text-xs text-muted-foreground">
+      Slow start: Claude Code and its MCP servers {duration(wait.startMs)}, first answer {duration(wait.modelMs)}.
+      {wait.retries > 0 && ` Requests to Anthropic failed and were tried again ${wait.retries} time${wait.retries === 1 ? "" : "s"} (${wait.reason}).`}
+      {wait.startMs >= SLOW_MS && wait.mcp.length > 0 && ` MCP servers not connected: ${wait.mcp.join(", ")}.`}
+    </p>
+  );
+}
+
 /** Claude-style progress line: a small pixel buddy, a changing verb and the elapsed time. */
-function Working() {
+function Working({ label }: { label?: string | null }) {
   const [seconds, setSeconds] = useState(0);
   useEffect(() => {
     const started = Date.now();
@@ -581,7 +599,7 @@ function Working() {
   return (
     <p role="status" className="flex items-center gap-2 text-sm text-[#D97757]">
       <PixelBuddy />
-      <span className="font-medium">{VERBS[Math.floor(seconds / 3) % VERBS.length]}…</span>
+      <span className="font-medium">{label ?? VERBS[Math.floor(seconds / 3) % VERBS.length]}…</span>
       <span className="text-xs text-muted-foreground">({seconds}s)</span>
     </p>
   );

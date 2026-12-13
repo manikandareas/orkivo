@@ -4,7 +4,11 @@ All notable changes to Orkivo are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+### Added
+- Chats: while a Claude reply waits, the progress line says whether Claude Code is still starting or is trying a failed request again. A reply that took 15 seconds or more to begin shows where the time went, and MCP servers that were not connected.
+
 ### Fixed
+- Windows: **Open sign-in page** and **Copy sign-in link** never appeared during sign-in, because the terminal held back the link until Orkivo answered a question it ignored.
 - Links in chat replies, onboarding and Databases did nothing when clicked; they now open in your default browser and bring it to the front. Web addresses written out in a reply are links too.
 
 ## [0.4.0] - 2026-12-13

@@ -344,6 +344,11 @@ beforeEach(() => {
       case "chat_send": {
         if (cliGone) throw cliGoneError;
         const { text, onEvent } = args as { text: string; onEvent: { onmessage: (e: unknown) => void } };
+        if (text === "slow") {
+          onEvent.onmessage({ kind: "waiting", text: "Claude is trying again (overloaded, 529)" });
+          return new Promise((resolve) => setTimeout(() => resolve({ id: "c1", provider: "claudeCode", accountId: null, model: "", folder: "/data/chats/files/c1", title: "t", session: "s1", updatedAt: 3,
+            messages: [{ role: "user", text, steps: [], error: null }, { role: "assistant", text: "Done", steps: [], error: null, wait: { startMs: 31_000, modelMs: 95_000, mcp: ["hub"], retries: 3, reason: "overloaded, 529" } }] }), 300));
+        }
         if (text.startsWith("ask:")) {
           onEvent.onmessage({ kind: "permission", id: "q1", tool: "AskUserQuestion", step: { kind: "tool", label: "Used AskUserQuestion" }, detail: "{}",
             questions: [{ question: "Which database?", header: "DB", options: [{ label: "Postgres", description: "main" }, { label: "MySQL" }] },
@@ -1613,4 +1618,19 @@ test("a click on a web link opens it in the default browser", async () => {
   expect(fireEvent.click(link.firstElementChild!)).toBe(false);
   link.remove();
   await waitFor(() => expect(calls.find((c) => c.cmd === "open_link")?.args).toEqual({ url: "https://example.com/a?b=1" }));
+});
+
+test("a slow reply says what it is waiting for, and afterwards where the time went", async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(within(screen.getByRole("navigation", { name: "Main" })).getByRole("button", { name: "Chats" }));
+  await user.click(await screen.findByRole("button", { name: /Choose folder/ }));
+  await user.type(screen.getByRole("textbox", { name: "Message" }), "slow");
+  await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
+  await user.click(screen.getByRole("button", { name: "Send" }));
+  expect(await screen.findByText(/Claude is trying again \(overloaded, 529\)/)).toBeVisible();
+  const note = await screen.findByText(/^Slow start:/);
+  expect(note).toHaveTextContent("Claude Code and its MCP servers 31s, first answer 1m 35s.");
+  expect(note).toHaveTextContent("tried again 3 times (overloaded, 529)");
+  expect(note).toHaveTextContent("MCP servers not connected: hub.");
 });

@@ -6,13 +6,14 @@ use crate::{Error, Result, pty};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-const MAX_LINE: usize = 400;
+/// Sign-in links can be several hundred characters long.
+const MAX_LINE: usize = 2000;
 const MAX_READ: u64 = 64 * 1024;
 const MAX_INPUT: usize = 4096;
 
@@ -99,11 +100,13 @@ impl Proc {
     }
 }
 
+type Input = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
+
 /// A running install or sign-in. It can be cancelled from another thread while `wait` runs,
 /// and is killed when the app exits.
 pub struct Run {
     procs: Mutex<Vec<Proc>>,
-    input: Mutex<Option<Box<dyn Write + Send>>>,
+    input: Input,
     lines: Mutex<Receiver<String>>,
     what: &'static str,
 }
@@ -139,13 +142,20 @@ impl Run {
         // 1000 columns: a long sign-in link is never wrapped onto two lines.
         let p = pty::spawn(argv, &std::env::temp_dir(), env, 40, 1000)?;
         let (tx, rx) = mpsc::channel();
-        read_lines(Some(p.reader), &tx);
+        let input: Input = Arc::new(Mutex::new(Some(p.writer)));
+        let screen = Screen {
+            reader: p.reader,
+            input: input.clone(),
+            seq: Vec::new(),
+            out: Vec::new(),
+        };
+        read_lines(Some(screen), &tx);
         Ok(Run {
             procs: Mutex::new(vec![Proc::Pty {
                 child: p.child,
                 _master: p.master,
             }]),
-            input: Mutex::new(Some(p.writer)),
+            input,
             lines: Mutex::new(rx),
             what: "sign-in",
         })
@@ -180,7 +190,7 @@ impl Run {
         read_lines(b.stderr.take(), &tx);
         Ok(Run {
             procs: Mutex::new(vec![Proc::Pipe(a), Proc::Pipe(b)]),
-            input: Mutex::new(None),
+            input: Input::default(),
             lines: Mutex::new(rx),
             what: "install",
         })
@@ -281,6 +291,63 @@ fn supervise(
     }
 }
 
+/// A terminal's output as plain lines. It answers the questions a terminal must answer: Windows'
+/// ConPTY holds back everything the program prints until it is told where the cursor is.
+struct Screen {
+    reader: Box<dyn Read + Send>,
+    input: Input,
+    /// An escape sequence whose end has not arrived yet.
+    seq: Vec<u8>,
+    out: Vec<u8>,
+}
+
+impl Screen {
+    fn byte(&mut self, b: u8) {
+        if self.seq.is_empty() && b != 0x1b {
+            self.out.push(b);
+            return;
+        }
+        self.seq.push(b);
+        let csi = self.seq.len() < 2 || self.seq[1] == b'[';
+        if csi && self.seq.len() < 64 && (self.seq.len() < 3 || !(0x40..=0x7e).contains(&b)) {
+            return;
+        }
+        let seq = std::mem::take(&mut self.seq);
+        match seq.strip_prefix(b"\x1b[") {
+            Some(b"6n") => self.answer("\x1b[1;1R"),
+            Some(b"c" | b"0c") => self.answer("\x1b[?1;0c"),
+            // ConPTY may move the cursor to the next line instead of sending a newline.
+            Some([.., b'H' | b'f' | b'E' | b'B']) => self.out.push(b'\n'),
+            _ => self.out.extend(seq),
+        }
+    }
+
+    fn answer(&self, text: &str) {
+        if let Some(w) = self.input.lock().unwrap().as_mut() {
+            let _ = w.write_all(text.as_bytes()).and_then(|()| w.flush());
+        }
+    }
+}
+
+impl Read for Screen {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.out.is_empty() {
+            let mut chunk = [0; 4096];
+            let n = self.reader.read(&mut chunk)?;
+            if n == 0 {
+                return Ok(0);
+            }
+            for &b in &chunk[..n] {
+                self.byte(b);
+            }
+        }
+        let n = buf.len().min(self.out.len());
+        buf[..n].copy_from_slice(&self.out[..n]);
+        self.out.drain(..n);
+        Ok(n)
+    }
+}
+
 /// Reads a pipe on its own thread and sends each non-empty, cleaned line.
 fn read_lines(pipe: Option<impl Read + Send + 'static>, tx: &Sender<String>) {
     let Some(pipe) = pipe else { return };
@@ -353,10 +420,33 @@ fn clean(s: &str) -> String {
     out.trim().to_owned()
 }
 
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn a_sign_in_link_arrives_through_conpty() {
+        let argv = [
+            "cmd.exe",
+            "/c",
+            "echo https://example.test/login&& set /p code=Code:",
+        ];
+        let login = Run::terminal(&argv.map(String::from), &[]).unwrap();
+        // The link must arrive while the sign-in still waits for its code.
+        let first = login
+            .lines
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(20));
+        assert_eq!(first.unwrap(), "https://example.test/login");
+        login.send("abc-123").unwrap();
+        login.wait(Duration::from_secs(20), |_| {}).unwrap();
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     fn sh(script: &str) -> Command {
         let mut c = Command::new("/bin/sh");
@@ -455,6 +545,19 @@ mod tests {
     }
 
     #[test]
+    fn terminal_questions_are_answered_and_cursor_moves_split_lines() {
+        // Like ConPTY: nothing is printed until the cursor position arrives.
+        let login = sh_terminal(
+            r"stty raw -echo; printf '\033[6n'; p=$(dd bs=1 count=6 2>/dev/null); stty sane; printf 'at %s\033[3;1Hhttps://example.test/a\033[5;1HPaste code\n' ${#p}",
+        );
+        let mut lines = Vec::new();
+        login
+            .wait(Duration::from_secs(10), |l| lines.push(l))
+            .unwrap();
+        assert_eq!(lines, ["at 6", "https://example.test/a", "Paste code"]);
+    }
+
+    #[test]
     fn login_fails_when_the_command_fails_or_is_cancelled() {
         let failed = sh_terminal("echo 'Login cancelled'; exit 1");
         assert_eq!(
@@ -478,6 +581,6 @@ mod tests {
         assert_eq!(clean("\x1b[1;32m✔ Done\x1b[0m\x07"), "✔ Done");
         assert_eq!(clean("\x1b]8;;https://x\x1b\\link\x1b]8;;\x1b\\"), "link");
         assert_eq!(clean("\x1b(Bplain"), "plain");
-        assert_eq!(clean(&"a".repeat(1000)).len(), MAX_LINE);
+        assert_eq!(clean(&"a".repeat(3000)).len(), MAX_LINE);
     }
 }

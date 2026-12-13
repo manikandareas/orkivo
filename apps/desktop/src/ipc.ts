@@ -70,7 +70,9 @@ export interface Account {
 }
 /** A chat (ADR 0020): one provider CLI run per message, with the account's login. */
 export interface ChatStep { kind: "read" | "edit" | "search" | "web" | "command" | "tool"; label: string }
-export interface ChatMsg { role: "user" | "assistant"; text: string; steps: ChatStep[]; error: string | null; attachments?: string[] }
+/** Claude only: where the time before a reply's first output went. */
+export interface ChatWait { startMs: number; modelMs: number; mcp: string[]; retries: number; reason: string | null }
+export interface ChatMsg { role: "user" | "assistant"; text: string; steps: ChatStep[]; error: string | null; attachments?: string[]; wait?: ChatWait }
 export interface CliChat {
   id: string;
   provider: ProviderKind;
@@ -87,6 +89,8 @@ export interface CliChat {
 export interface CliChatSummary { id: string; title: string; provider: ProviderKind; accountId: string | null; updatedAt: number }
 export type CliChatEvent =
   | { kind: "text"; text: string }
+  /** What the reply waits for; null = the model. */
+  | { kind: "waiting"; text: string | null }
   | { kind: "step"; step: ChatStep }
   /** The AI asks to do something; answer with `chatPermission`. */
   | { kind: "permission"; id: string; tool: string; step: ChatStep; detail: string; questions?: AgentQuestion[] };
