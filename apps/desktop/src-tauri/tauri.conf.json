@@ -12,7 +12,7 @@
   "app": {
     "windows": [{ "title": "Orkivo", "width": 1200, "height": 780, "maximized": true, "minWidth": 720, "minHeight": 480 }],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: orkivo-preview: http://orkivo-preview.localhost; font-src 'self' data:; connect-src ipc: http://ipc.localhost; frame-src orkivo-preview: http://orkivo-preview.localhost"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: orkivo-preview: http://orkivo-preview.localhost; font-src 'self' data:; media-src 'self' data:; connect-src ipc: http://ipc.localhost; frame-src orkivo-preview: http://orkivo-preview.localhost"
     }
   },
   "plugins": {

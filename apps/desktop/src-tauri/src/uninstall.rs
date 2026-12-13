@@ -122,6 +122,8 @@ pub(crate) fn uninstall_app<Rt: Runtime>(
     if let Plan::Manual(hint) = &plan {
         return Err(failed(hint));
     }
+    // Their approval helper is Orkivo's own executable, which Windows cannot remove while it runs.
+    orkivo_core::cli_chat::close_idle(None);
     match plan {
         Plan::Remove(paths) => {
             for p in paths {

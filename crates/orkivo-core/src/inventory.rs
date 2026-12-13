@@ -116,7 +116,7 @@ pub(crate) fn home(kind: ProviderKind, config_dir: Option<&str>) -> Result<PathB
     match config_dir {
         Some(d) => Ok(PathBuf::from(d)),
         None => {
-            let home = PathBuf::from(std::env::var("HOME").map_err(|_| Error::NotFound)?);
+            let home = std::env::home_dir().ok_or(Error::NotFound)?;
             Ok(match kind {
                 ProviderKind::ClaudeCode => home.join(".claude"),
                 ProviderKind::Codex => home.join(".codex"),

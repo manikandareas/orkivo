@@ -1,5 +1,4 @@
-import finishedSound from "./agent-finished.wav";
-import askingSound from "./agent-asking.wav";
+import { playSound } from "./lib/sound";
 import { Tabs } from "@base-ui/react/tabs";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Bot, Code, FolderKanban, LayoutDashboard, MessagesSquare, Monitor, Plus, Server, Folder, FolderOpen, Moon, Pencil, Settings as SettingsIcon, SquareTerminal, Sun, Trash2 } from "lucide-react";
@@ -102,8 +101,7 @@ export default function App() {
     setLive(sessions);
     if (incoming.length && developerRef.current) {
       setNotifications((current) => [...current, ...incoming].slice(-3));
-      const source = incoming.some(({ kind }) => kind === "asking") ? askingSound : finishedSound;
-      if (typeof Audio !== "undefined") void new Audio(source).play()?.catch(() => {});
+      playSound(incoming.some(({ kind }) => kind === "asking") ? "asking" : "finished");
     }
   }, []);
   const dismissNotification = useCallback((id: string) => {
@@ -143,11 +141,11 @@ export default function App() {
   const [chatNotes, setChatNotes] = useState<ChatCompletion[]>([]);
   const chatFinished = useCallback((chatId: string, title: string, failed: boolean) => {
     setChatNotes((n) => [...n, { id: `${chatId}:${Date.now()}`, chatId, title, failed }].slice(-3));
-    if (typeof Audio !== "undefined") void new Audio(finishedSound).play()?.catch(() => {});
+    playSound("finished");
   }, []);
   const chatAsking = useCallback((chatId: string, title: string) => {
     setChatNotes((n) => [...n, { id: `${chatId}:ask:${Date.now()}`, chatId, title, failed: false, asking: true }].slice(-3));
-    if (typeof Audio !== "undefined") void new Audio(askingSound).play()?.catch(() => {});
+    playSound("asking");
   }, []);
   const dismissChatNote = useCallback((id: string) => setChatNotes((n) => n.filter((x) => x.id !== id)), []);
   const [errors, setErrors] = useState<ErrorNote[]>([]);

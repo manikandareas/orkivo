@@ -213,12 +213,12 @@ pub fn masked(spec: &Spec) -> Spec {
 }
 
 /// `.claude.json` of the account: in its config folder, or in the home folder for the default login.
-fn claude_json(home: Option<&str>) -> Result<PathBuf> {
+pub(crate) fn claude_json(home: Option<&str>) -> Result<PathBuf> {
     Ok(match home {
         Some(dir) => PathBuf::from(dir).join(".claude.json"),
-        None => {
-            PathBuf::from(std::env::var_os("HOME").ok_or(Error::NotFound)?).join(".claude.json")
-        }
+        None => std::env::home_dir()
+            .ok_or(Error::NotFound)?
+            .join(".claude.json"),
     })
 }
 

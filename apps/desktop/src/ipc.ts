@@ -79,6 +79,8 @@ export interface CliChat {
   folder: string;
   title: string;
   session: string | null;
+  /** Claude replies skip the account's MCP servers. */
+  mcpOff?: boolean;
   updatedAt: number;
   messages: ChatMsg[];
 }
@@ -491,6 +493,7 @@ export const api = {
   chatSetAccount: (id: string, provider: ProviderKind, accountId: string | null) =>
     invoke<CliChat>("chat_set_account", { id, provider, accountId }),
   chatSetModel: (id: string, model: string) => invoke<CliChat>("chat_set_model", { id, model }),
+  chatSetMcpOff: (id: string, off: boolean) => invoke<CliChat>("chat_set_mcp_off", { id, off }),
   chatDelete: (id: string) => invoke<void>("chat_delete", { id }),
   // `sessionId`: inspect that pane's current folder instead of the workspace folder.
   /** Opens a workspace file (office, audio, video, HTML) in its default app, or reveals it in the file manager. */

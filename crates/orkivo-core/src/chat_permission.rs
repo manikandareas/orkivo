@@ -1,7 +1,7 @@
 //! Per-action approval for Chats (ADR 0020). Claude Code in print mode cannot ask the user, so a
 //! chat run passes `--permission-prompt-tool mcp__orkivo_permissions__approve`, served by Orkivo's
 //! own executable in helper mode (`MCP_ARG`). The helper forwards each request over a loopback
-//! socket, guarded by a per-turn token, to the running app, which shows Allow / Deny in the chat
+//! socket, guarded by a per-process token, to the running app, which shows Allow / Deny in the chat
 //! and answers. No answer (Stop, app closed) is a deny.
 
 use serde_json::{Value, json};
@@ -14,7 +14,7 @@ pub const SERVER: &str = "orkivo_permissions";
 pub const TOOL: &str = "mcp__orkivo_permissions__approve";
 const MAX_LINE: u64 = 4 * 1024 * 1024;
 
-/// `--mcp-config` value that starts the helper for one turn.
+/// `--mcp-config` value that starts the helper for one Claude process.
 pub fn mcp_config(exe: &str, addr: &str, token: &str) -> String {
     json!({"mcpServers": {SERVER: {
         "type": "stdio",
