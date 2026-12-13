@@ -1623,6 +1623,7 @@ fn chat_delete<Rt: tauri::Runtime>(
     if runs.0.lock().unwrap().contains_key(&id) {
         return Err(orkivo_core::Error::InvalidInput("Stop the reply first.".into()).into());
     }
+    cli_chat::close_idle(Some(&id));
     Ok(cli_chat::delete(&chats_dir(&app)?, &id)?)
 }
 
@@ -1751,6 +1752,7 @@ async fn delete_all_data<Rt: tauri::Runtime>(
     if !sup.active_ids().is_empty() || !runs.is_idle() {
         return Err(orkivo_core::Error::Busy.into());
     }
+    cli_chat::close_idle(None);
     match std::fs::remove_dir_all(chats_dir(&app)?) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             return Err(orkivo_core::Error::from(e).into());
@@ -2390,6 +2392,7 @@ pub fn run() {
                 && let Some(runs) = app.try_state::<ChatRuns>()
             {
                 runs.cancel_all();
+                cli_chat::close_idle(None);
             }
             if let tauri::RunEvent::Exit = event
                 && let Some(runs) = app.try_state::<SetupRuns>()

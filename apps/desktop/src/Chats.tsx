@@ -220,11 +220,11 @@ function Home({ initialFolder, visible, targets, recent, label, onOpen, onStart,
   );
 }
 
-/** Claude starts the account's MCP servers again for every message; turning them off makes replies start sooner. */
+/** Claude starts the account's MCP servers before a chat's first reply; turning them off makes it start sooner. */
 function McpToggle({ off, disabled, onChange }: { off: boolean; disabled?: boolean; onChange: (off: boolean) => void }) {
   return (
     <button type="button" disabled={disabled} className={`${pill} disabled:opacity-50`} onClick={() => onChange(!off)}
-      title={off ? "MCP servers are off: replies start sooner, but the AI cannot use tools such as Databases" : "MCP servers start with every message. Turn them off for faster replies when you don't need tools such as Databases"}>
+      title={off ? "MCP servers are off: the first reply starts sooner, but the AI cannot use tools such as Databases" : "MCP servers start before the first reply. Turn them off for a faster start when you don't need tools such as Databases"}>
       <Plug aria-hidden className="mr-1 inline size-3.5" />{off ? "MCP off" : "MCP on"}
     </button>
   );

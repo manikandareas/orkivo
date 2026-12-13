@@ -318,6 +318,25 @@ pub fn recheck_executable(path: &Path, confirmed_fingerprint: &str) -> Result<Tr
     Ok(t)
 }
 
+/// Writes a script that can be run at once. `cp` makes the file: if this process had it open for
+/// writing, a process another test starts meanwhile would hold it too ("Text file busy").
+#[cfg(all(test, unix))]
+pub(crate) fn write_script(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let source = path.with_extension("src");
+    std::fs::write(&source, text).unwrap();
+    assert!(
+        Command::new("cp")
+            .arg(&source)
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::remove_file(source).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     #[cfg(unix)]
@@ -336,8 +355,7 @@ mod tests {
 
     fn fake_cli(dir: &Path, name: &str, script: &str) {
         let p = dir.join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&p, &format!("#!/bin/sh\n{script}\n"));
     }
 
     #[test]

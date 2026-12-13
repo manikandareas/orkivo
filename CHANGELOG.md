@@ -5,11 +5,15 @@ All notable changes to Orkivo are listed here. The format follows [Keep a Change
 ## [Unreleased]
 
 ### Added
-- Chats: **MCP on / MCP off** under the message box. Claude Code starts the account's MCP servers for every message, which can make replies slow to start, especially on Windows. Turning them off for a chat skips that; they stay on by default.
+- Chats: **MCP on / MCP off** under the message box turns the account's MCP servers off for a chat that does not need them, so its first reply starts sooner. They stay on by default.
+
+### Changed
+- Chats: Claude Code stays running between a chat's messages (up to five minutes), so MCP servers no longer delay every reply, only the first. Slow servers could hold up each message for seconds, up to about 30, most noticeably on Windows.
 
 ### Fixed
 - Linux: notification sounds were silent because WebKitGTK cannot play audio files served from inside the app; they now play from an inlined copy.
 - Windows: chats with a Claude Code installed through npm (`claude.cmd`) could run in `C:\Windows` instead of the chat's folder, because the folder was passed as `\\?\C:\…`, which cmd.exe refuses. Existing chats continue in a new session with a recap.
+- Windows: Settings → MCP, Skills and Plugins could not find the default login's folder (it was looked up through `HOME`, which Windows does not set).
 
 ## [0.3.3] - 2026-12-11
 

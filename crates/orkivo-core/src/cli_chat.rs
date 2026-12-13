@@ -1,6 +1,7 @@
-//! Chats for non-developers: one provider CLI run per message, in its documented non-interactive
+//! Chats for non-developers through the provider CLI's documented non-interactive
 //! mode (`claude -p --output-format stream-json`, `codex exec --json`), with the chosen account's
-//! login and the conversation continued by the provider's own session id (ADR 0020).
+//! login and the conversation continued by the provider's own session id (ADR 0020). Codex runs once
+//! per message; a Claude process stays up between messages (`Process`) so its MCP servers do too.
 //!
 //! Claude runs with `--permission-mode acceptEdits` and Bash disabled: it can read and edit files
 //! in the chat folder, search the web and use the account's MCP servers, but not run commands.
@@ -17,9 +18,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
 pub use tokio_util::sync::CancellationToken;
 
 static HELPER: OnceLock<String> = OnceLock::new();
@@ -33,6 +35,9 @@ const MAX_REPLY: usize = 2 * 1024 * 1024;
 const MAX_STEPS: usize = 200;
 const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const TITLE_CHARS: usize = 60;
+/// How long a Claude process waits for the chat's next message, and how many may wait at once.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const MAX_IDLE: usize = 3;
 const MAX_ATTACHMENTS: usize = 10;
 const MAX_ATTACHMENT: u64 = 25 * 1024 * 1024;
 
@@ -99,7 +104,7 @@ pub struct Chat {
     pub title: String,
     /// Provider session (Claude) or thread (Codex) id, set after the first reply.
     pub session: Option<String>,
-    /// Claude only: skip the account's MCP servers, which the CLI otherwise starts for every message.
+    /// Claude only: skip the account's MCP servers, which delay a new process's first reply.
     #[serde(default)]
     pub mcp_off: bool,
     /// Milliseconds since the Unix epoch.
@@ -429,7 +434,7 @@ pub fn create(
 /// One line: Windows refuses line breaks in arguments to a `.cmd` CLI ("batch file arguments are invalid").
 pub const CHART_HINT: &str = "Orkivo renders charts. Whenever you show numbers as a chart or graph, do not draw it with ASCII or Unicode blocks; write a fenced code block whose language is `chart` (the opening fence ```chart on its own line) and whose body is a plain JSON Chart.js config such as {\"type\": \"bar\", \"data\": {\"labels\": [\"A\", \"B\"], \"datasets\": [{\"label\": \"Count\", \"data\": [3, 5]}]}}, then a closing ``` line. Types: bar, line, pie, doughnut, polarArea, radar, scatter, bubble. JSON only (no functions or comments); colours and options are optional; at most 5000 data points.";
 
-/// CLI arguments for one message; the prompt itself goes to stdin. `extra_dir` is another folder
+/// CLI arguments for the chat; the prompt itself goes to stdin. `extra_dir` is another folder
 /// the AI may read (the chat's attachments when it works in a folder the user chose).
 /// `permission` is the approval helper's `--mcp-config`: with it every action, Bash included, is
 /// asked in the chat; without it Claude may edit files unasked and Bash is disabled.
@@ -437,6 +442,8 @@ pub fn args(chat: &Chat, extra_dir: Option<&str>, permission: Option<&str>) -> V
     let mut a: Vec<String> = match chat.provider {
         ProviderKind::ClaudeCode => [
             "-p",
+            "--input-format",
+            "stream-json",
             "--output-format",
             "stream-json",
             "--verbose",
@@ -781,6 +788,249 @@ pub async fn send(
     Ok(chat)
 }
 
+type PermissionRequest = (String, Value, oneshot::Sender<chat_permission::Reply>);
+
+/// A running provider CLI. Fields drop in order: closing stdin first lets the CLI (and, behind a
+/// Windows `.cmd`, the real process `child` is not) end by itself.
+struct Process {
+    stdin: Option<tokio::process::ChildStdin>,
+    child: tokio::process::Child,
+    lines: mpsc::Receiver<String>,
+    permissions: mpsc::Receiver<PermissionRequest>,
+    errors: JoinHandle<String>,
+    /// Output reader and approval listener; aborted on drop.
+    _tasks: JoinSet<()>,
+    /// `context_key` it was started with.
+    key: u64,
+}
+
+/// A Claude process waiting for its chat's next message.
+struct Idle {
+    process: Process,
+    session: Option<String>,
+    /// Order of parking: finds the oldest, and tells an expiry timer whether it is still its process.
+    turn: u64,
+}
+
+static IDLE: std::sync::LazyLock<Mutex<HashMap<String, Idle>>> =
+    std::sync::LazyLock::new(Default::default);
+
+impl Process {
+    async fn start(
+        mut cmd: tokio::process::Command,
+        chat: &Chat,
+        extra_dir: Option<&str>,
+        key: u64,
+    ) -> Result<Process> {
+        // Claude asks the user through Orkivo's approval helper when it is available.
+        let (perm_tx, permissions) = mpsc::channel(8);
+        let mut tasks = JoinSet::new();
+        let mut permission = None;
+        if chat.provider == ProviderKind::ClaudeCode
+            && let Some(exe) = HELPER.get()
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?.to_string();
+            let token = uuid::Uuid::new_v4().to_string();
+            permission = Some(chat_permission::mcp_config(exe, &addr, &token));
+            tasks.spawn(serve_permissions(listener, token, perm_tx));
+        }
+        cmd.args(args(chat, extra_dir, permission.as_deref()))
+            .current_dir(&chat.folder)
+            // A task outliving its reply would start turns nobody asked for while the process waits.
+            .env("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| Error::Io(format!("cannot run {}: {e}", chat.provider.executable())))?;
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let errors = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = (&mut stderr).take(64 * 1024).read_to_end(&mut buf).await;
+            // Drain the rest so the CLI never blocks on a full pipe.
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        // Lines arrive over a channel so waiting for them can be combined with approval requests.
+        let (line_tx, lines) = mpsc::channel::<String>(64);
+        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        tasks.spawn(async move {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match (&mut stdout)
+                    .take(MAX_LINE as u64)
+                    .read_line(&mut line)
+                    .await
+                {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if line_tx.send(line.clone()).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Process {
+            stdin: child.stdin.take(),
+            child,
+            lines,
+            permissions,
+            errors,
+            _tasks: tasks,
+            key,
+        })
+    }
+
+    /// Still running, and silent since its last reply (leftover output would be read as the next one).
+    fn is_ready(&mut self) -> bool {
+        loop {
+            match self.lines.try_recv() {
+                Ok(line) if parse(ProviderKind::ClaudeCode, &line).is_empty() => {}
+                Ok(_) | Err(mpsc::error::TryRecvError::Disconnected) => return false,
+                Err(mpsc::error::TryRecvError::Empty) => break,
+            }
+        }
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Lets the CLI end by itself (stopping its MCP servers); killed after 5 seconds.
+    async fn close(mut self) {
+        drop(self.stdin.take());
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await;
+    }
+}
+
+/// Everything a running Claude read at start. A change (another model, account or MCP server, an
+/// edited CLAUDE.md, a new sign-in) gives another key, so the next message starts a new process.
+fn context_key(program: &Path, chat: &Chat, home: Option<&str>, extra_dir: Option<&str>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    let plain = Chat {
+        session: None,
+        messages: vec![],
+        ..chat.clone()
+    };
+    (args(&plain, extra_dir, None), &chat.folder, home).hash(&mut h);
+    let folder = Path::new(&chat.folder);
+    let mut files = vec![program.to_owned()];
+    files.extend(
+        [
+            "CLAUDE.md",
+            "CLAUDE.local.md",
+            ".mcp.json",
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+        ]
+        .map(|f| folder.join(f)),
+    );
+    if let Ok(dir) = crate::inventory::home(chat.provider, home) {
+        files.extend(["CLAUDE.md", "settings.json", ".credentials.json"].map(|f| dir.join(f)));
+    }
+    for f in files {
+        let stamp: Option<(u64, Option<SystemTime>)> = std::fs::metadata(&f)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        (f, stamp).hash(&mut h);
+    }
+    // Claude rewrites `.claude.json` all the time; only its MCP servers matter here.
+    if let Some(v) = crate::mcp_servers::claude_json(home)
+        .ok()
+        .and_then(|f| std::fs::read(f).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    {
+        for servers in [
+            v.get("mcpServers"),
+            v.get("projects")
+                .and_then(|p| p.get(&chat.folder))
+                .and_then(|p| p.get("mcpServers")),
+        ] {
+            servers.map(Value::to_string).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// The chat's waiting process, when it still fits. One that does not is closed.
+fn take_idle(chat: &Chat, key: u64) -> Option<Process> {
+    let mut idle = IDLE.lock().unwrap().remove(&chat.id)?;
+    if idle.process.key == key && idle.session == chat.session && idle.process.is_ready() {
+        return Some(idle.process);
+    }
+    tokio::spawn(idle.process.close());
+    None
+}
+
+/// Keeps the process for the chat's next message, for at most `IDLE_TIMEOUT`.
+fn park(chat: &Chat, process: Process) {
+    static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let turn = TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let oldest = {
+        let mut all = IDLE.lock().unwrap();
+        all.insert(
+            chat.id.clone(),
+            Idle {
+                process,
+                session: chat.session.clone(),
+                turn,
+            },
+        );
+        let oldest = all
+            .iter()
+            .min_by_key(|(_, i)| i.turn)
+            .map(|(k, _)| k.clone());
+        (all.len() > MAX_IDLE)
+            .then(|| all.remove(&oldest?))
+            .flatten()
+    };
+    if let Some(i) = oldest {
+        tokio::spawn(i.process.close());
+    }
+    let id = chat.id.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(IDLE_TIMEOUT).await;
+        let expired = {
+            let mut all = IDLE.lock().unwrap();
+            (all.get(&id).map(|i| i.turn) == Some(turn))
+                .then(|| all.remove(&id))
+                .flatten()
+        };
+        if let Some(i) = expired {
+            i.process.close().await;
+        }
+    });
+}
+
+/// Ends waiting Claude processes: one chat's, or all (`None`).
+pub fn close_idle(id: Option<&str>) {
+    let mut all = IDLE.lock().unwrap();
+    match id {
+        Some(id) => drop(all.remove(id)),
+        None => all.clear(),
+    }
+}
+
+/// One message as the CLI reads it on stdin: a JSON line for Claude, plain text for Codex.
+fn input(provider: ProviderKind, text: &str) -> String {
+    match provider {
+        ProviderKind::ClaudeCode => {
+            let message =
+                serde_json::json!({"type": "user", "message": {"role": "user", "content": text}});
+            format!("{message}\n")
+        }
+        ProviderKind::Codex => text.to_owned(),
+    }
+}
+
+/// Claude's last line for a message; the process then waits for the next one.
+fn ends_turn(line: &str) -> bool {
+    line.contains("\"result\"")
+        && serde_json::from_str::<Value>(line).is_ok_and(|v| v["type"] == "result")
+}
+
 #[allow(clippy::too_many_arguments)] // one turn's inputs; grouping them adds nothing.
 async fn run(
     store: &Store,
@@ -792,71 +1042,30 @@ async fn run(
     reply: &mut Message,
     emit: &mut impl FnMut(ChatEvent),
 ) -> Result<()> {
-    // Claude asks the user through Orkivo's approval helper when it is available.
-    let (perm_tx, mut perm_rx) =
-        mpsc::channel::<(String, Value, oneshot::Sender<chat_permission::Reply>)>(8);
-    let mut listener_task = None;
-    let mut permission = None;
-    if chat.provider == ProviderKind::ClaudeCode
-        && let Some(exe) = HELPER.get()
-    {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?.to_string();
-        let token = uuid::Uuid::new_v4().to_string();
-        permission = Some(chat_permission::mcp_config(exe, &addr, &token));
-        listener_task = Some(tokio::spawn(serve_permissions(listener, token, perm_tx)));
-    }
-    let mut cmd = cli_command(store, chat.provider, home).await?;
-    cmd.args(args(chat, extra_dir, permission.as_deref()))
-        .current_dir(&chat.folder)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| Error::Io(format!("cannot run {}: {e}", chat.provider.executable())))?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let prompt = text.to_owned();
+    let claude = chat.provider == ProviderKind::ClaudeCode;
+    let cmd = cli_command(store, chat.provider, home).await?;
+    let key = context_key(Path::new(cmd.as_std().get_program()), chat, home, extra_dir);
+    let mut process = match take_idle(chat, key) {
+        Some(p) => p,
+        None => Process::start(cmd, chat, extra_dir, key).await?,
+    };
+    let mut stdin = process.stdin.take().expect("piped stdin");
+    let prompt = input(chat.provider, text);
     // Written concurrently so a CLI that streams before reading all input cannot deadlock.
     let writer = tokio::spawn(async move {
         let _ = stdin.write_all(prompt.as_bytes()).await;
-    });
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let errors = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = (&mut stderr).take(64 * 1024).read_to_end(&mut buf).await;
-        // Drain the rest so the CLI never blocks on a full pipe.
-        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-    // Lines arrive over a channel so waiting for them can be combined with approval requests.
-    let (line_tx, mut line_rx) = mpsc::channel::<String>(64);
-    let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-    let reader = tokio::spawn(async move {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match (&mut stdout)
-                .take(MAX_LINE as u64)
-                .read_line(&mut line)
-                .await
-            {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    if line_tx.send(line.clone()).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
+        let _ = stdin.flush().await;
+        // Codex starts when its input ends; Claude's stays open for the next message.
+        claude.then_some(stdin)
     });
     let (mut failed, mut final_text) = (None, None);
     let mut limits = Vec::new();
     let mut waiting: Vec<String> = Vec::new();
+    // `None`: the reply is complete and the process still runs.
     let read = async {
         loop {
             tokio::select! {
-                line = line_rx.recv() => {
+                line = process.lines.recv() => {
                     let Some(line) = line else { break };
                     for p in parse(chat.provider, &line) {
                         match p {
@@ -880,8 +1089,11 @@ async fn run(
                             _ => {}
                         }
                     }
+                    if claude && ends_turn(&line) {
+                        return Ok(None);
+                    }
                 }
-                Some((tool, input, answer)) = perm_rx.recv() => {
+                Some((tool, input, answer)) = process.permissions.recv() => {
                     let id = uuid::Uuid::new_v4().to_string();
                     let Parsed::Step(step) = claude_tool(&tool, &input) else { continue };
                     let detail: String = serde_json::to_string_pretty(&input)
@@ -898,7 +1110,7 @@ async fn run(
                 }
             }
         }
-        child.wait().await
+        process.child.wait().await.map(Some)
     };
     let outcome = tokio::select! {
         status = tokio::time::timeout(TURN_TIMEOUT, read) => Some(status),
@@ -911,19 +1123,20 @@ async fn run(
             pending.remove(id);
         }
     }
-    if let Some(task) = listener_task {
-        task.abort();
-    }
-    reader.abort();
-    writer.abort();
     let Some(status) = outcome else {
-        let _ = child.kill().await;
+        writer.abort();
+        let _ = process.child.kill().await;
         return Err(Error::Io("Stopped.".into()));
     };
-    let status = status.map_err(|_| {
-        Error::Io("The reply took longer than 30 minutes and was stopped.".into())
-    })??;
-    let stderr = errors.await.unwrap_or_default();
+    let status = match status {
+        Ok(status) => status?,
+        Err(_) => {
+            writer.abort();
+            return Err(Error::Io(
+                "The reply took longer than 30 minutes and was stopped.".into(),
+            ));
+        }
+    };
     // Default logins have no usage snapshot; a failed write must not fail the reply.
     if let Some(account) = chat.account_id.as_deref() {
         let _ = crate::usage::record_claude_limits(store, account, limits).await;
@@ -936,10 +1149,25 @@ async fn run(
             text: reply.text.clone(),
         });
     }
+    let Some(status) = status else {
+        process.stdin = writer.await.ok().flatten();
+        // After a failure (e.g. signed out) the next message starts clean.
+        if failed.is_none() && process.stdin.is_some() {
+            park(chat, process);
+        } else {
+            tokio::spawn(process.close());
+        }
+        return failed.map_or(Ok(()), |why| {
+            Err(Error::Io(why.chars().take(2000).collect()))
+        });
+    };
+    writer.abort();
     if let Some(why) = failed {
         return Err(Error::Io(why.chars().take(2000).collect()));
     }
-    if !status.success() && reply.text.trim().is_empty() {
+    // Claude always ends a reply with a result, so its exit without one is a failure too.
+    if (claude || !status.success()) && reply.text.trim().is_empty() {
+        let stderr = process.errors.await.unwrap_or_default();
         let why: String = stderr
             .trim()
             .chars()
@@ -958,7 +1186,7 @@ async fn run(
     Ok(())
 }
 
-/// Accepts the approval helper's requests for one turn: `{token, tool, input}` in, `allow`/`deny` out.
+/// Accepts the approval helper's requests for one process: `{token, tool, input}` in, `allow`/`deny` out.
 async fn serve_permissions(
     listener: tokio::net::TcpListener,
     token: String,
@@ -1393,5 +1621,94 @@ mod tests {
         .unwrap_err();
         assert!(matches!(e, Error::ExecutableUntrusted(_)), "{e:?}");
         assert!(get(data.path(), &c.id).unwrap().messages.is_empty());
+    }
+
+    /// A stand-in for Claude's stream-json mode: each reply is its process id and some flags.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_claude_process_serves_messages_until_something_changes() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().to_str();
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(bin.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let exe = bin.path().join("claude");
+        crate::provider::write_script(
+            &exe,
+            r#"#!/bin/sh
+flags=
+for a in "$@"; do case "$a" in --resume|--strict-mcp-config) flags="$flags $a" ;; esac; done
+while read -r line; do
+  case "$line" in *hang*) sleep 60 ;; esac
+  echo '{"type":"system","subtype":"init","session_id":"s1"}'
+  case "$line" in
+    *fail*) echo '{"type":"result","subtype":"error","is_error":true,"result":"nope"}' ;;
+    *) echo "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"$$$flags\"}" ;;
+  esac
+done
+"#,
+        );
+        let trusted = crate::provider::verify_executable(&exe).unwrap();
+        let store = Store::open(&data.path().join("db")).await.unwrap();
+        let path = trusted.path.to_str().unwrap();
+        store
+            .upsert_profile(
+                ProviderKind::ClaudeCode,
+                "Claude Code",
+                path,
+                &trusted.fingerprint,
+            )
+            .await
+            .unwrap();
+        let dir = data.path();
+        let c = create(
+            dir,
+            &dir.join("files"),
+            ProviderKind::ClaudeCode,
+            None,
+            "",
+            folder.path().to_str(),
+        )
+        .unwrap();
+        let ask = async |text: &str, cancel: &CancellationToken| {
+            let chat = send(&store, dir, &c.id, home, text, &[], cancel, |_| {})
+                .await
+                .unwrap();
+            chat.messages.last().unwrap().clone()
+        };
+        let go = CancellationToken::new();
+        let pid = |m: &Message| m.text.split(' ').next().unwrap().to_owned();
+
+        let first = ask("one", &go).await;
+        assert!(!pid(&first).is_empty() && !first.text.contains("--resume"));
+        assert_eq!(pid(&ask("two\nlines", &go).await), pid(&first));
+
+        // Another setting or edited instructions: a new process that continues the session.
+        set_mcp_off(dir, &c.id, true).unwrap();
+        let off = ask("three", &go).await;
+        assert_ne!(pid(&off), pid(&first));
+        assert!(off.text.contains("--strict-mcp-config") && off.text.contains("--resume"));
+        set_memory(dir, &c.id, "Use metric units.").unwrap();
+        let memory = ask("four", &go).await;
+        assert_ne!(pid(&memory), pid(&off));
+
+        // A failed or stopped reply does not leave its process waiting.
+        assert!(ask("fail", &go).await.error.unwrap().contains("nope"));
+        assert!(!IDLE.lock().unwrap().contains_key(&c.id));
+        let stop = CancellationToken::new();
+        let (stopped, ()) = tokio::join!(ask("hang", &stop), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            stop.cancel();
+        });
+        assert!(stopped.error.unwrap().contains("Stopped"));
+        assert!(!IDLE.lock().unwrap().contains_key(&c.id));
+
+        let last = ask("five", &go).await;
+        assert!(IDLE.lock().unwrap().contains_key(&c.id));
+        close_idle(Some(&c.id));
+        assert_ne!(pid(&ask("six", &go).await), pid(&last));
+        close_idle(Some(&c.id));
     }
 }
