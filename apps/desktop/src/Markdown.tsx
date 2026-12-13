@@ -208,22 +208,27 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
-const INLINE = /(!\[[^\]]*\]\([^)\s]+\)|`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|\*[^*\s][^*]*\*|\[[^\]]+\]\(([^)\s]+)\))/g;
+const INLINE = /(!\[[^\]]*\]\([^)\s]+\)|`[^`]+`|\*\*[^*]+\*\*|__[^_]+__|\*[^*\s][^*]*\*|\[[^\]]+\]\(([^)\s]+)\)|https?:\/\/[^\s<>"`*]+)/g;
 
 function inline(text: string): ReactNode[] {
   const out: ReactNode[] = [];
   let last = 0;
   for (const m of text.matchAll(INLINE)) {
     if (m.index > last) out.push(text.slice(last, m.index));
-    const t = m[0];
+    let t = m[0];
     const key = out.length;
-    if (t.startsWith("![")) {
+    if (/^https?:/.test(t)) {
+      // Punctuation after a bare URL belongs to the sentence, and so does a ")" the URL did not open.
+      t = t.replace(/[.,;:!?'\]]+$/, "");
+      while (t.endsWith(")") && t.split(")").length > t.split("(").length) t = t.slice(0, -1).replace(/[.,;:!?'\]]+$/, "");
+      out.push(<a key={key} href={t} target="_blank" rel="noreferrer" className="break-words underline underline-offset-2">{t}</a>);
+    } else if (t.startsWith("![")) {
       const src = t.slice(t.indexOf("](") + 2, -1);
       out.push(/^https?:/.test(src) ? <a key={key} href={src} target="_blank" rel="noreferrer" className="underline underline-offset-2">{t.slice(2, t.indexOf("]("))}</a>
         : <FileRef key={key} path={src} label={t.slice(2, t.indexOf("](")) || src} />);
     } else if (t.startsWith("`") && PREVIEWABLE.test(t.slice(1, -1)) && !/\s/.test(t.slice(1, -1))) out.push(<FileRef key={key} path={t.slice(1, -1)} label={t.slice(1, -1)} chip />);
     else if (t.startsWith("`")) out.push(<code key={key} className="rounded bg-muted px-1 py-0.5 font-mono text-[0.9em]">{t.slice(1, -1)}</code>);
-    else if (t.startsWith("**") || t.startsWith("__")) out.push(<strong key={key}>{t.slice(2, -2)}</strong>);
+    else if (t.startsWith("**") || t.startsWith("__")) out.push(<strong key={key}>{inline(t.slice(2, -2))}</strong>);
     else if (t.startsWith("*")) out.push(<em key={key}>{t.slice(1, -1)}</em>);
     else {
       const label = t.slice(1, t.indexOf("]("));

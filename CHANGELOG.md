@@ -4,6 +4,9 @@ All notable changes to Orkivo are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+### Fixed
+- Links in chat replies, onboarding and Databases did nothing when clicked; they now open in your default browser. Web addresses written out in a reply are links too.
+
 ## [0.4.0] - 2026-12-13
 
 ### Added

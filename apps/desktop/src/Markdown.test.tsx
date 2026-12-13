@@ -58,3 +58,10 @@ test("without a chat folder, file names stay text", () => {
   render(<Markdown text={"See `report.html`"} />);
   expect(screen.getByText("report.html").tagName).toBe("CODE");
 });
+
+test("links and bare URLs open outside the app, without the sentence's punctuation", () => {
+  render(<Markdown text={"See [docs](https://a.dev/x), **https://b.dev/y_z_1** (https://c.dev/p?q=1). https://d.dev/W_(x)! `https://e.dev`"} />);
+  const links = screen.getAllByRole("link");
+  expect(links.map((a) => a.getAttribute("href"))).toEqual(["https://a.dev/x", "https://b.dev/y_z_1", "https://c.dev/p?q=1", "https://d.dev/W_(x)"]);
+  for (const a of links) expect(a).toHaveAttribute("target", "_blank");
+});
