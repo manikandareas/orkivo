@@ -4,9 +4,10 @@ All notable changes to Orkivo are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-13
+
 ### Added
 - Chats: **MCP on / MCP off** under the message box turns the account's MCP servers off for a chat that does not need them, so its first reply starts sooner. They stay on by default.
-
 - Notifications now also appear over other apps while Orkivo is not the active window, on Linux, Windows and macOS: a chat or agent that needs your approval or has finished, errors, and new releases. Click one to open the chat or session.
 
 ### Changed
