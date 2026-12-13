@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
@@ -126,6 +126,24 @@ pub struct Message {
     /// Names of files attached to a user message.
     #[serde(default)]
     pub attachments: Vec<String>,
+    /// Claude only: where the time before the first answer went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<Wait>,
+}
+
+/// The wait before a reply's first output.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Wait {
+    /// Until Claude Code was ready: its start, hooks and MCP servers.
+    pub start_ms: u64,
+    /// From then until the first output: the model and any retries.
+    pub model_ms: u64,
+    /// MCP servers that were not connected when Claude Code was ready.
+    pub mcp: Vec<String>,
+    /// Requests to the provider's API that failed and were tried again, and the last reason.
+    pub retries: u32,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -140,6 +158,10 @@ pub struct Step {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ChatEvent {
+    /// What the reply is waiting for; `None` = the model.
+    Waiting {
+        text: Option<String>,
+    },
     Text {
         text: String,
     },
@@ -162,6 +184,10 @@ pub enum ChatEvent {
 #[derive(Debug, PartialEq)]
 enum Parsed {
     Session(String),
+    /// Claude Code is ready; the MCP servers that are not connected.
+    Ready(Vec<String>),
+    /// A request to the API failed and is tried again.
+    Retry(String),
     Text(String),
     /// A new text block starts (e.g. after a tool call); separates it from the text before.
     Break,
@@ -553,9 +579,29 @@ fn claude_tool(name: &str, input: &Value) -> Parsed {
 fn parse_claude(v: &Value) -> Vec<Parsed> {
     let str_at = |p: &str| v.pointer(p).and_then(Value::as_str);
     match str_at("/type") {
-        Some("system") if str_at("/subtype") == Some("init") => str_at("/session_id")
-            .map(|s| vec![Parsed::Session(s.into())])
-            .unwrap_or_default(),
+        Some("system") if str_at("/subtype") == Some("init") => {
+            let off = v
+                .get("mcp_servers")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|s| s.get("status").and_then(Value::as_str) != Some("connected"))
+                .filter_map(|s| s.get("name").and_then(Value::as_str))
+                .take(20)
+                .map(|n| n.chars().take(100).collect())
+                .collect();
+            str_at("/session_id")
+                .map(|s| Parsed::Session(s.into()))
+                .into_iter()
+                .chain([Parsed::Ready(off)])
+                .collect()
+        }
+        Some("system") if str_at("/subtype") == Some("api_retry") => {
+            let error = str_at("/error").unwrap_or("connection failed");
+            let status = v.get("error_status").and_then(Value::as_u64);
+            let reason = status.map_or(error.to_owned(), |s| format!("{error}, {s}"));
+            vec![Parsed::Retry(reason.chars().take(200).collect())]
+        }
         Some("stream_event")
             if str_at("/event/type") == Some("content_block_start")
                 && str_at("/event/content_block/type") == Some("text") =>
@@ -1043,6 +1089,12 @@ async fn run(
     emit: &mut impl FnMut(ChatEvent),
 ) -> Result<()> {
     let claude = chat.provider == ProviderKind::ClaudeCode;
+    let started = Instant::now();
+    if claude {
+        emit(ChatEvent::Waiting {
+            text: Some("Starting Claude Code".into()),
+        });
+    }
     let cmd = cli_command(store, chat.provider, home).await?;
     let key = context_key(Path::new(cmd.as_std().get_program()), chat, home, extra_dir);
     let mut process = match take_idle(chat, key) {
@@ -1061,6 +1113,7 @@ async fn run(
     let (mut failed, mut final_text) = (None, None);
     let mut limits = Vec::new();
     let mut waiting: Vec<String> = Vec::new();
+    let mut answered = false;
     // `None`: the reply is complete and the process still runs.
     let read = async {
         loop {
@@ -1068,8 +1121,33 @@ async fn run(
                 line = process.lines.recv() => {
                     let Some(line) = line else { break };
                     for p in parse(chat.provider, &line) {
+                        if matches!(p, Parsed::Text(_) | Parsed::Step(_) | Parsed::Final(_) | Parsed::Failed(_))
+                            && !answered
+                            && let Some(w) = &mut reply.wait
+                        {
+                            answered = true;
+                            w.model_ms = (started.elapsed().as_millis() as u64).saturating_sub(w.start_ms);
+                            emit(ChatEvent::Waiting { text: None });
+                        }
                         match p {
                             Parsed::Session(s) => chat.session = Some(s),
+                            Parsed::Ready(mcp) if reply.wait.is_none() => {
+                                reply.wait = Some(Wait {
+                                    start_ms: started.elapsed().as_millis() as u64,
+                                    mcp,
+                                    ..Default::default()
+                                });
+                                emit(ChatEvent::Waiting { text: None });
+                            }
+                            Parsed::Retry(reason) => {
+                                if let Some(w) = &mut reply.wait {
+                                    w.retries += 1;
+                                    emit(ChatEvent::Waiting {
+                                        text: Some(format!("Claude is trying again ({reason})")),
+                                    });
+                                    w.reason = Some(reason);
+                                }
+                            }
                             Parsed::Text(t) if reply.text.len() < MAX_REPLY => {
                                 reply.text.push_str(&t);
                                 emit(ChatEvent::Text { text: t });
@@ -1379,6 +1457,30 @@ mod tests {
     }
 
     #[test]
+    fn claude_reports_unconnected_mcp_servers_and_retries() {
+        let claude = |l: &str| parse(ProviderKind::ClaudeCode, l);
+        assert_eq!(
+            claude(
+                r#"{"type":"system","subtype":"init","session_id":"s1","mcp_servers":[{"name":"ok","status":"connected"},{"name":"slow","status":"pending"},{"name":"bad","status":"failed"}]}"#
+            ),
+            [
+                Parsed::Session("s1".into()),
+                Parsed::Ready(vec!["slow".into(), "bad".into()])
+            ]
+        );
+        assert_eq!(
+            claude(
+                r#"{"type":"system","subtype":"api_retry","attempt":1,"error_status":529,"error":"overloaded"}"#
+            ),
+            [Parsed::Retry("overloaded, 529".into())]
+        );
+        assert_eq!(
+            claude(r#"{"type":"system","subtype":"api_retry","error_status":null}"#),
+            [Parsed::Retry("connection failed".into())]
+        );
+    }
+
+    #[test]
     fn claude_stream_json_is_parsed() {
         let lines = [
             r#"{"type":"system","subtype":"init","session_id":"s1","cwd":"/x"}"#,
@@ -1400,6 +1502,7 @@ mod tests {
             got,
             vec![
                 Parsed::Session("s1".into()),
+                Parsed::Ready(vec![]),
                 Parsed::Break,
                 Parsed::Text("hel".into()),
                 Parsed::Step(Step {

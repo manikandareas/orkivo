@@ -26,5 +26,6 @@ A new user who is not a developer had to find Settings → Accounts, confirm an 
 - The Codex installer puts `codex` in `$CODEX_INSTALL_DIR` or `~/.local/bin` (checked in its script, 2026-12-09), which the search path covers.
 - Tried natively on macOS (2026-12-09, by the human): onboarding's "Add an account" creates the Claude Code account and `claude auth login` on the pseudo-terminal opens the browser (Google sign-in, then Authorize), and `claude auth status` for that account's folder confirmed the login. The card used to say "is added." while waiting, which read as success; it now says it is waiting for the browser.
 - **Not yet validated natively:** `codex login` on the pseudo-terminal, pasting a code, Cancel during install or sign-in, Linux distributions without curl, and Windows sign-in through ConPTY.
+- Windows (2026-12-13, v0.4.0, by the human): the sign-in link never appeared. ConPTY holds back all output until its cursor position query is answered; `setup` now answers it. A Windows test in CI covers this; the real sign-in there still has to be tried.
 - Windows install is out of scope (the installer is refused there; the user installs by hand).
 - A Node-based CLI installed with nvm or similar is still not on the search path; such a user starts Orkivo from a terminal or uses the official installer.
