@@ -4,6 +4,7 @@ import { X } from "lucide-react";
 import { getVersion } from "@tauri-apps/api/app";
 import { Button } from "@/components/ui/button";
 import { api, errorMessage, type AppRelease } from "@/ipc";
+import { playSound } from "@/lib/sound";
 
 const UPDATE_CHECK_MS = 6 * 60 * 60 * 1000;
 
@@ -18,6 +19,7 @@ export function AppUpdates({ sessionActive, toastRoot }: { sessionActive: boolea
   const [message, setMessage] = useState("");
   // A dismissed version is not shown again by the periodic check; a newer one is.
   const dismissed = useRef<string | null>(null);
+  const announced = useRef<string | null>(null);
 
   async function check() {
     setStatus("checking");
@@ -43,6 +45,9 @@ export function AppUpdates({ sessionActive, toastRoot }: { sessionActive: boolea
       if (!current || !latest) return;
       setAvailable(latest);
       if (latest.version !== dismissed.current) setRelease(latest);
+      if (latest.version === announced.current) return;
+      announced.current = latest.version;
+      void api.notifyAway(`Orkivo ${latest.version} is available`, "Open Orkivo to update.", null).then((away) => { if (away) playSound("finished"); });
     }, () => {});
     poll();
     // Long-running windows still hear about new releases.

@@ -1,4 +1,5 @@
 import { playSound } from "./lib/sound";
+import { listen } from "@tauri-apps/api/event";
 import { Tabs } from "@base-ui/react/tabs";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Bot, Code, FolderKanban, LayoutDashboard, MessagesSquare, Monitor, Plus, Server, Folder, FolderOpen, Moon, Pencil, Settings as SettingsIcon, SquareTerminal, Sun, Trash2 } from "lucide-react";
@@ -102,6 +103,10 @@ export default function App() {
     if (incoming.length && developerRef.current) {
       setNotifications((current) => [...current, ...incoming].slice(-3));
       playSound(incoming.some(({ kind }) => kind === "asking") ? "asking" : "finished");
+      for (const { key, agent, kind } of incoming) {
+        void api.notifyAway(`${agent.provider} ${kind === "asking" ? "needs your input" : "finished a turn"}`,
+          [agent.workspace, agent.account].filter(Boolean).join(" · "), `session:${key}`);
+      }
     }
   }, []);
   const dismissNotification = useCallback((id: string) => {
@@ -142,16 +147,20 @@ export default function App() {
   const chatFinished = useCallback((chatId: string, title: string, failed: boolean) => {
     setChatNotes((n) => [...n, { id: `${chatId}:${Date.now()}`, chatId, title, failed }].slice(-3));
     playSound("finished");
+    void api.notifyAway(failed ? "Chat reply failed" : "Chat reply is ready", title, `chat:${chatId}`);
   }, []);
   const chatAsking = useCallback((chatId: string, title: string) => {
     setChatNotes((n) => [...n, { id: `${chatId}:ask:${Date.now()}`, chatId, title, failed: false, asking: true }].slice(-3));
     playSound("asking");
+    void api.notifyAway("Chat needs your approval", title, `chat:${chatId}`);
   }, []);
   const dismissChatNote = useCallback((id: string) => setChatNotes((n) => n.filter((x) => x.id !== id)), []);
   const [errors, setErrors] = useState<ErrorNote[]>([]);
   const showError = useCallback((title: string, message: string) => {
     // The same problem again (e.g. clicking the same tool twice) moves its toast to the end instead of stacking copies.
     setErrors((all) => [...all.filter((x) => x.title !== title || x.message !== message), { id: `${Date.now()}:${all.length}`, title, message }].slice(-3));
+    // Errors in front of the user stay silent: they usually follow a click.
+    void api.notifyAway(title, message, null).then((away) => { if (away) playSound("finished"); });
   }, []);
   const dismissError = useCallback((id: string) => setErrors((all) => all.filter((x) => x.id !== id)), []);
   const [chatStart, setChatStart] = useState<{ folder: string; n: number } | null>(null);
@@ -159,6 +168,19 @@ export default function App() {
     setChatStart((c) => ({ folder: workspace.rootPath!, n: (c?.n ?? 0) + 1 }));
     setSection("Chats");
   };
+  // A click on a system notification opens what it was about.
+  const openTarget = useRef<(target: string) => void>(() => {});
+  useEffect(() => {
+    openTarget.current = (target) => {
+      const [kind, id] = [target.slice(0, target.indexOf(":")), target.slice(target.indexOf(":") + 1)];
+      if (kind === "chat") openChatTab(id);
+      if (kind === "session" && live[id]) openTerminal(id);
+    };
+  });
+  useEffect(() => {
+    const stop = listen<string>("notification-open", ({ payload }) => openTarget.current(payload));
+    return () => void stop.then((off) => off()).catch(() => {});
+  }, []);
   const finishOnboarding = (result: OnboardingResult) => {
     localStorage.setItem(ONBOARDING_KEY, "done");
     setOnboarding(false);

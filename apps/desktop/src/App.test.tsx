@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { emit } from "@tauri-apps/api/event";
 import App from "./App";
 import type { ConnectionProfile, LaunchOptions, SessionRecord, UsageSnapshot, Workspace } from "./ipc";
 
@@ -334,6 +335,8 @@ beforeEach(() => {
         return { id: "c1", provider: "claudeCode", accountId: null, model: (args as { model: string }).model, folder: "/data/chats/files/c1", title: "What is the budget?", session: "s1", updatedAt: 3, messages: [] };
       case "chat_set_mcp_off":
         return { id: "c1", provider: "claudeCode", accountId: null, model: "", mcpOff: (args as { off: boolean }).off, folder: "/data/chats/files/c1", title: "What is the budget?", session: "s1", updatedAt: 3, messages: [] };
+      case "notify_away":
+        return !document.hasFocus();
       case "chat_pick_files":
         return ["/home/u/notes.txt"];
       case "chat_send": {
@@ -402,7 +405,7 @@ beforeEach(() => {
       case "set_account_model":
         return null;
     }
-  });
+  }, { shouldMockEvents: true });
 });
 afterEach(() => {
   // A timed-out test never reaches its own `finally`; real timers here keep later tests unaffected.
@@ -1577,4 +1580,23 @@ test("Chats: a vanished CLI offers to confirm it again, in the reply and in the 
   expect(await screen.findByText(/Model list unavailable: \/old\/claude: cannot be resolved/)).toBeVisible();
   await user.click(screen.getByRole("button", { name: "Confirm Claude Code again" }));
   expect(await screen.findByRole("menuitemradio", { name: /^sonnet/ })).toBeVisible();
+});
+
+test("a chat asking for approval in the background notifies the system, and a click opens it", async () => {
+  const user = userEvent.setup();
+  vi.spyOn(document, "hasFocus").mockReturnValue(false);
+  render(<App />);
+  const nav = within(screen.getByRole("navigation", { name: "Main" }));
+  await user.click(nav.getByRole("button", { name: "Chats" }));
+  await user.click(await screen.findByRole("button", { name: /Choose folder/ }));
+  await user.type(screen.getByRole("textbox", { name: "Message" }), "ask: which one?");
+  await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
+  await user.click(screen.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(calls.find((c) => c.cmd === "notify_away")?.args)
+    .toMatchObject({ title: "Chat needs your approval", target: "chat:c1" }));
+  await user.click(nav.getByRole("button", { name: "Settings" }));
+  expect(screen.queryByRole("region", { name: /^Chat:/ })).toBeNull();
+  await act(() => emit("notification-open", "chat:c1"));
+  expect(await screen.findByRole("region", { name: /^Chat:/ })).toBeVisible();
+  vi.mocked(document.hasFocus).mockRestore();
 });

@@ -493,6 +493,9 @@ export const api = {
   chatSetAccount: (id: string, provider: ProviderKind, accountId: string | null) =>
     invoke<CliChat>("chat_set_account", { id, provider, accountId }),
   chatSetModel: (id: string, model: string) => invoke<CliChat>("chat_set_model", { id, model }),
+  /** A system notification, only while Orkivo is not the active window; true when it was shown. */
+  notifyAway: (title: string, body: string, target: string | null) =>
+    invoke<boolean>("notify_away", { title, body, target }).catch(() => false),
   chatSetMcpOff: (id: string, off: boolean) => invoke<CliChat>("chat_set_mcp_off", { id, off }),
   chatDelete: (id: string) => invoke<void>("chat_delete", { id }),
   // `sessionId`: inspect that pane's current folder instead of the workspace folder.

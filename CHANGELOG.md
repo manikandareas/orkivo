@@ -7,7 +7,10 @@ All notable changes to Orkivo are listed here. The format follows [Keep a Change
 ### Added
 - Chats: **MCP on / MCP off** under the message box turns the account's MCP servers off for a chat that does not need them, so its first reply starts sooner. They stay on by default.
 
+- Notifications now also appear over other apps while Orkivo is not the active window, on Linux, Windows and macOS: a chat or agent that needs your approval or has finished, errors, and new releases. Click one to open the chat or session.
+
 ### Changed
+- Notification sounds are louder and longer; they were easy to miss.
 - Chats: Claude Code stays running between a chat's messages (up to five minutes), so MCP servers no longer delay every reply, only the first. Slow servers could hold up each message for seconds, up to about 30, most noticeably on Windows.
 
 ### Fixed
