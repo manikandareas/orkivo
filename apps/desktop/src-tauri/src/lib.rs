@@ -1439,6 +1439,27 @@ impl ChatRuns {
     pub(crate) fn is_idle(&self) -> bool {
         self.0.lock().unwrap().is_empty()
     }
+    /// Registers a run of the chat; refused while one runs.
+    fn start(&self, id: &str) -> Result<cli_chat::CancellationToken, orkivo_core::Error> {
+        let mut map = self.0.lock().unwrap();
+        if map.contains_key(id) {
+            return Err(orkivo_core::Error::InvalidInput(
+                "This chat is still answering.".into(),
+            ));
+        }
+        let cancel = cli_chat::CancellationToken::new();
+        map.insert(id.to_owned(), cancel.clone());
+        Ok(cancel)
+    }
+    /// Refuses while the chat answers.
+    fn idle(&self, id: &str) -> Result<(), orkivo_core::Error> {
+        if self.0.lock().unwrap().contains_key(id) {
+            return Err(orkivo_core::Error::Conflict(
+                "Wait for the reply to finish.".into(),
+            ));
+        }
+        Ok(())
+    }
     fn cancel_all(&self) {
         self.0.lock().unwrap().values().for_each(|c| c.cancel());
     }
@@ -1608,16 +1629,7 @@ async fn chat_send<Rt: tauri::Runtime>(
     let dir = chats_dir(&app)?;
     let chat = cli_chat::get(&dir, &id)?;
     let home = account_home(&store, chat.provider, chat.account_id.clone()).await?;
-    let cancel = cli_chat::CancellationToken::new();
-    {
-        let mut map = runs.0.lock().unwrap();
-        if map.contains_key(&id) {
-            return Err(
-                orkivo_core::Error::InvalidInput("This chat is still answering.".into()).into(),
-            );
-        }
-        map.insert(id.clone(), cancel.clone());
-    }
+    let cancel = runs.start(&id)?;
     let result = cli_chat::send(
         &store,
         &dir,
@@ -1633,6 +1645,104 @@ async fn chat_send<Rt: tauri::Runtime>(
     .await;
     runs.0.lock().unwrap().remove(&id);
     Ok(result?)
+}
+
+/// A message for the chat's running reply (docs/provider-engine.md §6.2).
+#[tauri::command]
+async fn chat_steer(id: String, text: String) -> R<()> {
+    Ok(cli_chat::steer(&id, &text).await?)
+}
+
+/// Compacts the chat's conversation in the provider, streamed like a reply.
+#[tauri::command]
+async fn chat_compact<Rt: tauri::Runtime>(
+    app: tauri::AppHandle<Rt>,
+    store: State<'_, Store>,
+    runs: State<'_, ChatRuns>,
+    id: String,
+    on_event: Channel<InvokeResponseBody>,
+) -> R<cli_chat::Chat> {
+    let dir = chats_dir(&app)?;
+    let chat = cli_chat::get(&dir, &id)?;
+    let home = account_home(&store, chat.provider, chat.account_id.clone()).await?;
+    let cancel = runs.start(&id)?;
+    let result = cli_chat::compact(&store, &dir, &id, home.as_deref(), &cancel, |ev| {
+        let _ = on_event.send(json(ev));
+    })
+    .await;
+    runs.0.lock().unwrap().remove(&id);
+    Ok(result?)
+}
+
+/// Goes back to a reply; later messages go, and Claude restores the files it changed since.
+#[tauri::command]
+async fn chat_revert<Rt: tauri::Runtime>(
+    app: tauri::AppHandle<Rt>,
+    store: State<'_, Store>,
+    runs: State<'_, ChatRuns>,
+    id: String,
+    index: usize,
+) -> R<cli_chat::Reverted> {
+    runs.idle(&id)?;
+    let dir = chats_dir(&app)?;
+    let chat = cli_chat::get(&dir, &id)?;
+    let home = account_home(&store, chat.provider, chat.account_id).await?;
+    Ok(cli_chat::revert(&store, &dir, &id, home.as_deref(), index).await?)
+}
+
+/// A new chat that continues from a reply of this one.
+#[tauri::command]
+async fn chat_fork<Rt: tauri::Runtime>(
+    app: tauri::AppHandle<Rt>,
+    store: State<'_, Store>,
+    runs: State<'_, ChatRuns>,
+    id: String,
+    index: usize,
+) -> R<cli_chat::Chat> {
+    runs.idle(&id)?;
+    let dir = chats_dir(&app)?;
+    let chat = cli_chat::get(&dir, &id)?;
+    let home = account_home(&store, chat.provider, chat.account_id).await?;
+    Ok(cli_chat::fork(&store, &dir, &id, home.as_deref(), index).await?)
+}
+
+#[tauri::command]
+async fn chat_rename<Rt: tauri::Runtime>(
+    app: tauri::AppHandle<Rt>,
+    store: State<'_, Store>,
+    id: String,
+    title: String,
+) -> R<cli_chat::Chat> {
+    let dir = chats_dir(&app)?;
+    let chat = cli_chat::get(&dir, &id)?;
+    let home = account_home(&store, chat.provider, chat.account_id).await?;
+    Ok(cli_chat::rename(&dir, &id, home.as_deref(), &title).await?)
+}
+
+/// The MCP servers of the chat's running CLI; null while none runs for it.
+#[tauri::command]
+async fn chat_mcp_status<Rt: tauri::Runtime>(
+    app: tauri::AppHandle<Rt>,
+    store: State<'_, Store>,
+    id: String,
+) -> R<Option<Vec<orkivo_core::engine::McpServer>>> {
+    let dir = chats_dir(&app)?;
+    let chat = cli_chat::get(&dir, &id)?;
+    let home = account_home(&store, chat.provider, chat.account_id).await?;
+    Ok(cli_chat::mcp_status(&dir, &id, home.as_deref()).await?)
+}
+
+#[tauri::command]
+async fn chat_mcp_reconnect<Rt: tauri::Runtime>(
+    app: tauri::AppHandle<Rt>,
+    store: State<'_, Store>,
+    id: String,
+    name: String,
+) -> R<()> {
+    let dir = chats_dir(&app)?;
+    let chat = cli_chat::get(&dir, &id)?;
+    let home = account_home(&store, chat.provider, chat.account_id).await?;
+    Ok(cli_chat::mcp_reconnect(&dir, &id, home.as_deref(), &name).await?)
 }
 
 /// File picker for chat attachments (the 📎 button); returns absolute paths.
@@ -2301,6 +2411,13 @@ fn with_commands<Rt: tauri::Runtime>(builder: tauri::Builder<Rt>) -> tauri::Buil
         chat_permission,
         chat_tasks,
         chat_task_stop,
+        chat_steer,
+        chat_compact,
+        chat_revert,
+        chat_fork,
+        chat_rename,
+        chat_mcp_status,
+        chat_mcp_reconnect,
         chat_file_preview,
         chat_set_model,
         chat_set_mcp_off,

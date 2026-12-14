@@ -2,8 +2,8 @@
 //! login, one thread per chat, replies streamed as chat events, approvals and questions answered
 //! in the chat, and Stop that interrupts the turn and ends the commands it started.
 use super::rpc::{Incoming, Rpc, RpcError};
-use super::{RuntimeMode, TaskInfo, version, wire};
-use crate::cli_chat::{Chat, ChatEvent, Message, PENDING, Step, TokenUsage};
+use super::{McpServer, RuntimeMode, TaskInfo, version, wire};
+use crate::cli_chat::{Chat, ChatEvent, Message, PENDING, SteerRx, Step, TokenUsage};
 use crate::provider::ProviderKind;
 use crate::storage::Store;
 use crate::{Error, Result};
@@ -72,6 +72,38 @@ async fn running(home: Option<&str>, thread: &str) -> Option<Arc<Engine>> {
                 && e.loaded.lock().unwrap().contains_key(thread)
         })
         .map(|(_, e)| e.clone())
+}
+
+/// The running engine for this login, if any.
+async fn running_login(home: Option<&str>) -> Option<Arc<Engine>> {
+    let all = ENGINES.lock().await;
+    all.iter()
+        .find(|((_, h), e)| h.as_deref() == home && e.alive.load(Ordering::SeqCst))
+        .map(|(_, e)| e.clone())
+}
+
+/// Names the thread in Codex's own list too, while its app-server runs.
+pub async fn rename(home: Option<&str>, thread: &str, name: &str) -> Result<()> {
+    match running(home, thread).await {
+        Some(e) => e.set_name(thread, name).await,
+        None => Ok(()),
+    }
+}
+
+/// The MCP servers of the login's running app-server; `None` when none runs.
+pub async fn mcp_status(home: Option<&str>) -> Result<Option<Vec<McpServer>>> {
+    match running_login(home).await {
+        Some(e) => e.mcp_servers().await.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Reloads the MCP servers of the login's running app-server (Codex reloads all of them).
+pub async fn mcp_reload(home: Option<&str>) -> Result<()> {
+    match running_login(home).await {
+        Some(e) => e.mcp_reload().await,
+        None => Ok(()),
+    }
 }
 
 /// Commands still running in the chat's thread (docs §6.6).
@@ -190,6 +222,84 @@ impl Engine {
         self.rpc.request(method, params, timeout).await
     }
 
+    async fn set_name(&self, thread: &str, name: &str) -> Result<()> {
+        self.rpc
+            .request(
+                "thread/name/set",
+                json!({"threadId": thread, "name": name}),
+                STOP_CALL,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn mcp_servers(&self) -> Result<Vec<McpServer>> {
+        let list = self
+            .rpc
+            .request(
+                "mcpServerStatus/list",
+                json!({"detail": "toolsAndAuthOnly"}),
+                CALL,
+            )
+            .await?;
+        Ok(list["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                Some(McpServer {
+                    name: m["name"].as_str()?.chars().take(100).collect(),
+                    status: m["runtimeStatus"]
+                        .as_str()
+                        .unwrap_or("notStarted")
+                        .chars()
+                        .take(40)
+                        .collect(),
+                })
+            })
+            .take(100)
+            .collect())
+    }
+
+    async fn mcp_reload(&self) -> Result<()> {
+        self.rpc
+            .request("config/mcpServer/reload", Value::Null, CALL)
+            .await?;
+        Ok(())
+    }
+
+    /// A new thread with the chat's history, before `before` (a turn id) when given.
+    pub(crate) async fn fork(&self, chat: &mut Chat, before: Option<&str>) -> Result<String> {
+        self.touch();
+        let (thread, _) = self.thread(chat).await?;
+        let mut params = json!({"threadId": thread, "cwd": chat.folder, "excludeTurns": true});
+        if let Some(b) = before {
+            params["beforeTurnId"] = json!(b);
+        }
+        let forked = self.rpc.request("thread/fork", params, CALL).await?;
+        let id = forked["thread"]["id"]
+            .as_str()
+            .ok_or_else(|| Error::Io("Codex did not fork the conversation.".into()))?
+            .to_owned();
+        let model = forked["model"].as_str().unwrap_or_default().to_owned();
+        self.loaded.lock().unwrap().insert(id.clone(), model);
+        Ok(id)
+    }
+
+    /// Drops turn `before` and every later turn from the chat's thread (files stay as they are).
+    pub(crate) async fn revert(&self, chat: &mut Chat, before: &str) -> Result<()> {
+        self.touch();
+        let (thread, _) = self.thread(chat).await?;
+        self.rpc
+            .request(
+                "thread/revert",
+                json!({"threadId": thread, "beforeTurnId": before}),
+                CALL,
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Background terminals of a thread (experimental API).
     // shortcut: a Codex without `thread/backgroundTerminals/*` lists nothing here (Stop during
     // a reply still ends its commands); track `item/*` commands if such a Codex is supported.
@@ -287,20 +397,33 @@ impl Engine {
         Ok((id, model))
     }
 
-    /// Runs one reply in the chat's thread, streaming it to `emit` and into `reply`.
+    /// Runs one reply in the chat's thread, streaming it to `emit` and into `reply`. `text`
+    /// `None` compacts the thread instead. A message from `steer` joins the running turn
+    /// (`turn/steer`): the reply so far and the message are added to the chat, and the rest
+    /// streams into `reply`.
     pub(crate) async fn turn(
         &self,
         chat: &mut Chat,
-        text: &str,
+        text: Option<&str>,
         cancel: &CancellationToken,
+        steer: &mut SteerRx,
         reply: &mut Message,
         emit: &mut impl FnMut(ChatEvent),
     ) -> Result<()> {
         self.touch();
         let (thread, thread_model) = self.thread(chat).await?;
-        let (tx, mut rx) = mpsc::channel(256);
+        let (tx, rx) = mpsc::channel(256);
         let _route = Route::add(&self.routes, &thread, tx);
         let mut st = TurnState::default();
+        let Some(text) = text else {
+            // Its turn id comes with `turn/started`.
+            self.rpc
+                .request("thread/compact/start", json!({"threadId": thread}), CALL)
+                .await?;
+            return self
+                .run_turn(&thread, chat, st, rx, cancel, steer, reply, emit)
+                .await;
+        };
         let mut params = mode_params(chat.runtime_mode);
         params["threadId"] = json!(thread);
         params["input"] = json!([{"type": "text", "text": text}]);
@@ -330,6 +453,24 @@ impl Engine {
         }
         let started = self.rpc.request("turn/start", params, CALL).await?;
         st.turn = started["turn"]["id"].as_str().map(str::to_owned);
+        self.run_turn(&thread, chat, st, rx, cancel, steer, reply, emit)
+            .await
+    }
+
+    /// Reads a started turn to its end.
+    #[allow(clippy::too_many_arguments)] // one turn's state; grouping it adds nothing.
+    async fn run_turn(
+        &self,
+        thread: &str,
+        chat: &mut Chat,
+        mut st: TurnState,
+        mut rx: mpsc::Receiver<Incoming>,
+        cancel: &CancellationToken,
+        steer: &mut SteerRx,
+        reply: &mut Message,
+        emit: &mut impl FnMut(ChatEvent),
+    ) -> Result<()> {
+        let thread = thread.to_owned();
         let limit = tokio::time::sleep(TURN_LIMIT);
         tokio::pin!(limit);
         let outcome = loop {
@@ -341,6 +482,42 @@ impl Engine {
                     if let Some(done) = self.handle(msg, &mut st, reply, emit).await {
                         break done;
                     }
+                }
+                Some((text, done)) = steer.recv() => {
+                    let Some(turn) = st.turn.clone() else {
+                        let _ = done.send(Err(Error::Conflict("The reply has not started yet.".into())));
+                        continue;
+                    };
+                    let sent = self
+                        .rpc
+                        .request(
+                            "turn/steer",
+                            json!({"threadId": thread, "expectedTurnId": turn, "input": [{"type": "text", "text": text}]}),
+                            CALL,
+                        )
+                        .await
+                        .map(drop)
+                        .map_err(Error::from);
+                    if sent.is_ok() {
+                        // Both parts belong to this turn: a revert goes before or after all of it.
+                        let done_part = std::mem::replace(reply, Message {
+                            role: "assistant".into(),
+                            ..Default::default()
+                        });
+                        chat.messages.push(Message {
+                            role: "assistant".into(),
+                            turn_id: Some(turn.clone()),
+                            ..done_part
+                        });
+                        chat.messages.push(Message {
+                            role: "user".into(),
+                            text: text.clone(),
+                            turn_id: Some(turn),
+                            ..Default::default()
+                        });
+                        emit(ChatEvent::Steer { text });
+                    }
+                    let _ = done.send(sent);
                 }
                 () = cancel.cancelled() => {
                     self.stop(&thread, &st, &mut rx).await;
@@ -361,6 +538,7 @@ impl Engine {
         if st.usage != TokenUsage::default() {
             reply.usage = Some(st.usage);
         }
+        reply.turn_id = st.turn;
         outcome
     }
 
@@ -382,6 +560,18 @@ impl Engine {
         }
         let str_at = |ptr: &str| p.pointer(ptr).and_then(Value::as_str);
         match method.as_str() {
+            // A compaction's turn: started by Codex, so its id comes here.
+            "turn/started" if st.turn.is_none() => {
+                st.turn = str_at("/turn/id").map(str::to_owned);
+            }
+            "item/started" if str_at("/item/type") == Some("contextCompaction") => {
+                push_step(
+                    reply,
+                    emit,
+                    crate::cli_chat::COMPACT_STEP,
+                    "Compacted the conversation".into(),
+                );
+            }
             "turn/completed" if st.turn.is_some() && str_at("/turn/id") == st.turn.as_deref() => {
                 return Some(match str_at("/turn/status") {
                     Some("completed") => Ok(()),
@@ -844,6 +1034,7 @@ mod tests {
             folder: "/data/chat".into(),
             title: "t".into(),
             session: session.map(Into::into),
+            resume_at: None,
             mcp_off: false,
             runtime_mode: RuntimeMode::default(),
             effort: String::new(),
@@ -863,11 +1054,19 @@ mod tests {
     ) -> (Result<()>, Message, Vec<ChatEvent>) {
         let mut reply = Message::default();
         let mut events = Vec::new();
+        let (_steer_tx, mut steer) = mpsc::channel(1);
         let r = e
-            .turn(chat, text, cancel, &mut reply, &mut |ev| {
-                on(&ev);
-                events.push(ev);
-            })
+            .turn(
+                chat,
+                Some(text),
+                cancel,
+                &mut steer,
+                &mut reply,
+                &mut |ev| {
+                    on(&ev);
+                    events.push(ev);
+                },
+            )
             .await;
         (r, reply, events)
     }
@@ -1055,6 +1254,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn steer_compact_fork_revert_name_and_mcp_status_speak_the_app_server() {
+        let (e, server) = engine(include_str!(
+            "../../tests/fixtures/engine/codex/thread_ops.ndjson"
+        ));
+        let mut c = chat(Some("t1"));
+        c.messages.push(Message {
+            role: "user".into(),
+            text: "Count from 1 to 60".into(),
+            ..Default::default()
+        });
+        // A message sent while the reply runs joins the turn and splits the reply there.
+        let (steer_tx, mut steer) = mpsc::channel(1);
+        let mut answer = None;
+        let mut reply = Message::default();
+        let mut events = Vec::new();
+        e.turn(
+            &mut c,
+            Some("Count from 1 to 60"),
+            &CancellationToken::new(),
+            &mut steer,
+            &mut reply,
+            &mut |ev| {
+                if matches!(ev, ChatEvent::Text { .. }) && answer.is_none() {
+                    let (done, rx) = oneshot::channel();
+                    steer_tx
+                        .try_send(("Stop counting and reply with just: STEERED".into(), done))
+                        .unwrap();
+                    answer = Some(rx);
+                }
+                events.push(ev);
+            },
+        )
+        .await
+        .unwrap();
+        answer.unwrap().await.unwrap().unwrap();
+        assert!(events.contains(&ChatEvent::Steer {
+            text: "Stop counting and reply with just: STEERED".into()
+        }));
+        let roles: Vec<(&str, &str, Option<&str>)> = c
+            .messages
+            .iter()
+            .map(|m| (m.role.as_str(), m.text.as_str(), m.turn_id.as_deref()))
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                ("user", "Count from 1 to 60", None),
+                ("assistant", "1\n2\n", Some("u3")),
+                (
+                    "user",
+                    "Stop counting and reply with just: STEERED",
+                    Some("u3")
+                ),
+            ]
+        );
+        assert_eq!(
+            (reply.text.as_str(), reply.turn_id.as_deref()),
+            ("STEERED", Some("u3"))
+        );
+
+        // A compaction runs as a turn Codex starts.
+        let mut compacted = Message::default();
+        e.turn(
+            &mut c,
+            None,
+            &CancellationToken::new(),
+            &mut steer,
+            &mut compacted,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(compacted.steps[0].kind, crate::cli_chat::COMPACT_STEP);
+        assert_eq!(compacted.turn_id.as_deref(), Some("u4"));
+
+        assert_eq!(e.fork(&mut c, Some("u2")).await.unwrap(), "t2");
+        e.revert(&mut c, "u3").await.unwrap();
+        e.set_name("t1", "Budget review").await.unwrap();
+        let servers = e.mcp_servers().await.unwrap();
+        assert_eq!(
+            servers,
+            [
+                McpServer {
+                    name: "docs".into(),
+                    status: "connected".into()
+                },
+                McpServer {
+                    name: "db".into(),
+                    status: "notStarted".into()
+                },
+            ]
+        );
+        e.mcp_reload().await.unwrap();
+        server.finish().await;
+    }
+
+    #[tokio::test]
     async fn a_codex_older_than_the_floor_is_refused() {
         let (e, _server) = engine(concat!(
             r#"{"type":"expect_outbound","frame":{"id":1,"method":"initialize","params":"<any>"}}"#,
@@ -1233,6 +1529,90 @@ mod tests {
         drop(e);
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(!alive("sleep 305"), "ending the engine ended its terminal");
+    }
+
+    /// G4 with the real Codex CLI (uses quota): steer, fork before a turn, revert, compact,
+    /// rename and MCP status. Run by hand:
+    /// `ORKIVO_NATIVE_CODEX=$(which codex) cargo test -p orkivo-core native_codex_thread_ops -- --ignored`
+    #[tokio::test]
+    #[ignore = "runs the real Codex CLI and uses quota"]
+    async fn native_codex_thread_ops() {
+        let program =
+            PathBuf::from(std::env::var("ORKIVO_NATIVE_CODEX").expect("ORKIVO_NATIVE_CODEX"));
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = chat(None);
+        c.effort = "low".into();
+        c.folder = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let e = Engine::start(program, None).await.unwrap();
+        let none = CancellationToken::new();
+        let (steer_tx, mut steer) = mpsc::channel(1);
+        let mut ask = async |c: &mut Chat, text: &str, steer_with: Option<&str>| {
+            let mut reply = Message {
+                role: "assistant".into(),
+                ..Default::default()
+            };
+            let mut sent = None;
+            e.turn(c, Some(text), &none, &mut steer, &mut reply, &mut |ev| {
+                if let (Some(t), ChatEvent::Text { .. }, None) = (steer_with, &ev, &sent) {
+                    let (done, rx) = oneshot::channel();
+                    steer_tx.try_send((t.to_owned(), done)).unwrap();
+                    sent = Some(rx);
+                }
+            })
+            .await
+            .unwrap();
+            c.messages.push(reply);
+        };
+        ask(&mut c, "Reply with just: one", None).await;
+        ask(&mut c, "Reply with just: two", None).await;
+        ask(
+            &mut c,
+            "Count from 1 to 60, one number per line.",
+            Some("Stop counting and reply with just: STEERED"),
+        )
+        .await;
+        assert!(
+            c.messages.last().unwrap().text.contains("STEERED"),
+            "{:?}",
+            c.messages
+        );
+        let (t2, t3) = (
+            c.messages[1].turn_id.clone().unwrap(),
+            c.messages.last().unwrap().turn_id.clone().unwrap(),
+        );
+
+        let mut fork = c.clone();
+        fork.session = Some(e.fork(&mut c, Some(&t2)).await.unwrap());
+        fork.messages.truncate(1);
+        ask(&mut fork, "Without tools: what was the last word you replied with before this message? Only that word.", None).await;
+        assert!(
+            fork.messages.last().unwrap().text.contains("one"),
+            "{:?}",
+            fork.messages.last()
+        );
+
+        e.revert(&mut c, &t3).await.unwrap();
+        ask(&mut c, "Without tools: what was the last word you replied with before this message? Only that word.", None).await;
+        assert!(
+            c.messages.last().unwrap().text.contains("two"),
+            "{:?}",
+            c.messages.last()
+        );
+
+        let mut compacted = Message::default();
+        e.turn(&mut c, None, &none, &mut steer, &mut compacted, &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(compacted.steps[0].kind, crate::cli_chat::COMPACT_STEP);
+        e.set_name(c.session.as_deref().unwrap(), "Orkivo native test")
+            .await
+            .unwrap();
+        e.mcp_servers().await.unwrap();
     }
 
     #[test]

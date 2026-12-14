@@ -6,7 +6,7 @@ title: Provider engine
 
 # Provider engine (Codex app-server and Claude Code control protocol)
 
-Status: **Accepted** plan (human, 2026-12-14), see [ADR 0024](adr/0024-provider-engine.md). P0 to P3 are built (§10); P4 and P5 are not. Decisions on the open questions are in §14.
+Status: **Accepted** plan (human, 2026-12-14), see [ADR 0024](adr/0024-provider-engine.md). P0 to P4 are built (§10); P5 is not. Decisions on the open questions are in §14.
 
 This document describes how Orkivo talks to Codex and Claude Code the way [T3 Code](https://github.com/pingdotgg/t3code) (MIT) does, rewritten in Rust inside `orkivo-core`, so that the CLIs' own features keep working in Orkivo: permission modes, approvals, interrupt, steering, background terminals and tasks, resume, fork, revert, compact, models, usage and sign-in state.
 
@@ -173,7 +173,7 @@ Status column: ✅ verified in the 2026-12-14 spikes, ◻ from the protocol and 
 |---|---|---|---|
 | Send and stream | `turn/start`, `item/agentMessage/delta` | `user` line, `text_delta` | ✅ both |
 | Reasoning display | `item/reasoning/summaryTextDelta` | `thinking_delta` | ◻ |
-| Steer (message while a turn runs) | `turn/steer {threadId, expectedTurnId, input}` | another `user` line (queued; `promptQueueing`) | ◻ |
+| Steer (message while a turn runs) | `turn/steer {threadId, expectedTurnId, input}` → `{turnId}`; the message joins the running turn as a second `userMessage` item | another `user` line: Claude queues it, ends the running reply with its own `result`, then answers it (a second `result`) | ✅ both (built) |
 | Interrupt | `turn/interrupt {threadId, turnId}` → `status:"interrupted"` | `interrupt` → `result` `error_during_execution` | ✅ both (Codex 300 ms, Claude 59 ms mid-stream) |
 | Token usage | `thread/tokenUsage/updated` | `result.usage`, `total_cost_usd` | ✅ both |
 | Plan / todo updates | `turn/plan/updated` | `TodoWrite` tool input | ◻ |
@@ -196,10 +196,10 @@ UI rule (from T3 Code): one pending request per item; a request still open when 
 | Feature | Codex | Claude Code | |
 |---|---|---|---|
 | Resume | `thread/resume {threadId}` | `--resume <id>` | ✅ Codex; Claude in production since ADR 0020 |
-| Fork | `thread/fork {threadId, lastTurnId?}` | `--resume <id> --fork-session` | ◻ |
-| Revert to a message | `thread/revert {threadId, beforeTurnId}` | `rewind_files {user_message_id}` + `--resume-session-at` | ◻ |
-| Compact | `thread/compact/start`, `thread/compacted` | `/compact` as a user message, `compact_boundary` | ◻ |
-| Rename | `thread/name/set` | `rename_session` | ◻ |
+| Fork | `thread/fork {threadId, beforeTurnId?, excludeTurns}` → a new thread | `--resume <id> --resume-session-at <reply uuid> --fork-session` on the next process | ✅ both (built) |
+| Revert to a message | `thread/revert {threadId, beforeTurnId}` (conversation only) | `rewind_files {user_message_id}` (files, only in the process that made the change) + the same truncating fork as Fork | ✅ both (built) |
+| Compact | `thread/compact/start` → `{}`; Codex starts a turn with a `contextCompaction` item | `/compact` as a user message → `compact_boundary`, `result` | ✅ both (built) |
+| Rename | `thread/name/set` → `thread/name/updated` | `rename_session {title, session_id}` | ✅ both (built, best effort) |
 | Archive | `thread/archive` | Orkivo-side only | ◻ |
 | History page | `thread/read`, `thread/turns/list` | Orkivo's chat file | ◻ |
 
@@ -207,8 +207,8 @@ UI rule (from T3 Code): one pending request per item; a request still open when 
 
 | Feature | Codex | Claude Code | |
 |---|---|---|---|
-| Status | `mcpServerStatus/list`, `mcpServer/startupStatus/updated` | `mcp_status`, `system/init.mcp_servers` | ◻ |
-| Reconnect / toggle | `config/mcpServer/reload` | `mcp_reconnect`, `mcp_toggle` | ◻ |
+| Status | `mcpServerStatus/list {detail:"toolsAndAuthOnly"}` → `runtimeStatus` | `mcp_status` → `{mcpServers}` | ✅ both (built, while the CLI runs) |
+| Reconnect / toggle | `config/mcpServer/reload` (all servers) | `mcp_reconnect {serverName}`; `mcp_toggle` not used | ✅ both (built) |
 | MCP on / off per chat (ADR 0020) | not available | `--strict-mcp-config` (as today) | existing |
 
 ### 6.6 Background terminals and tasks
@@ -240,7 +240,8 @@ Added fields, all `#[serde(default)]` so existing chats load unchanged:
 | `plan` | `bool` | default `false`; both providers (Claude turns it off when the plan is allowed) |
 | `effort` | `string` | "" = the model's default; one CLI argument, never starting with `-`; cleared when the model or account changes |
 | `messages[].usage` | `{input, cachedInput, output, reasoning}?` | tokens of the reply, summed over its model calls (Codex `thread/tokenUsage/updated` → `last`) |
-| `messages[].turnId` | `string?` | Codex turn id or Claude message uuid, for revert and fork |
+| `messages[].turnId` | `string?` | built: Codex turn id (both parts of a steered turn share it), or Claude message uuid (a reply's last assistant message; a user message's echo from `--replay-user-messages`), for revert and fork |
+| `resumeAt` | `string?` | built, Claude only: after a revert or in a fork, the next process runs `--resume <session> --resume-session-at <resumeAt> --fork-session`; cleared once Claude reports the new session |
 | `messages[].stopped` | `bool` | the turn was interrupted |
 
 Background tasks are not stored; they end with the process.
@@ -249,20 +250,21 @@ Background tasks are not stored; they end with the process.
 
 | Command | Change |
 |---|---|
-| `chat_send(id, text, attachments, onEvent)` | unchanged signature; if a turn is running it steers instead |
+| `chat_send(id, text, attachments, onEvent)` | unchanged; refused while a turn runs |
+| `chat_steer(id, text)` | built (instead of `chat_send` steering): sends the text to the running reply; resolves when the CLI took it. No attachments |
 | `chat_stop(id)` | Codex (built): `turn/interrupt`, then `thread/backgroundTerminals/terminate` for the commands this turn started; the app-server stays. Claude (built): open requests denied, `interrupt`, then up to 5 s for the `result`; the process stays for the next message, or is ended when no `result` comes |
 | `chat_permission(id, allow, answers?)` | unchanged (built): the id is Orkivo's, never the CLI's. "Allow for this session" stays in the chat view, which answers later requests of the same kind (`Command`, `Edit`, `Permissions`) itself |
 | `chat_set_mode(id, mode, confirm)` | built for both providers; full access needs `confirm: true`, sent after a confirmation dialog |
 | `chat_set_effort(id, effort)`, `chat_set_plan(id, plan)` | built; the model picker has an Effort group when the model lists levels, Plan is a toggle in every chat |
 | `chat_tasks(id)` / `chat_task_stop(id, taskId?)` | built; no `taskId` = stop all; a Claude task id must be one Claude listed |
 | `chat_delete(id)` | built: ends the chat's Codex terminals (`clean`) and its waiting Claude process with its tasks before the record is removed |
-| `chat_fork(id, messageIndex?)`, `chat_revert(id, messageIndex)`, `chat_compact(id)`, `chat_rename(id, title)` | new |
+| `chat_fork(id, index)`, `chat_revert(id, index)` → `{chat, filesRestored}`, `chat_compact(id, onEvent)`, `chat_rename(id, title)`, `chat_mcp_status(id)` → servers or null, `chat_mcp_reconnect(id, name)` | built. `index` is a reply; revert removes the later messages. Without provider ids (older chats; Claude before a compaction) the next message starts a new session with a recap. Codex refuses a cut inside a steered turn. Revert and fork are refused while a reply runs |
 | `account_status(provider, accountId?)` | new; starts the engine without a thread and returns sign-in, plan and quota |
 | `account_login_start(provider=codex, accountId?)` / `account_login_cancel` | new for Codex; Claude keeps the PTY sign-in |
 
 ### 7.3 Events (`ChatEvent`, streamed on the chat's Channel)
 
-Existing: `Waiting`, `Text`, `Step`, `Permission`. Added: `Reasoning {text}`, `Turn {state: started|completed|interrupted|failed, error?}`, `Permission` gains `options` and `kind` (`command | edit | permissions | question | elicitation`), `Task` (not built: the panel polls `chat_tasks` instead), `Usage {input, output, cached, costUsd?}`, `Quota {…}` (also feeds Overview usage), `Plan {steps}`, `Notice {level, text}` for `warning`, `configWarning`, `deprecationNotice`, `api_retry`.
+Existing: `Waiting`, `Text`, `Step`, `Permission`. Built in P4: `Steer {text}` (the reply so far ends, the message follows, a new reply starts; Codex sends it when `turn/steer` succeeds, Claude when the queued message's turn begins). Planned: `Reasoning {text}`, `Turn {state: started|completed|interrupted|failed, error?}`, `Permission` gains `options` and `kind` (`command | edit | permissions | question | elicitation`), `Task` (not built: the panel polls `chat_tasks` instead), `Usage {input, output, cached, costUsd?}`, `Quota {…}` (also feeds Overview usage), `Plan {steps}`, `Notice {level, text}` for `warning`, `configWarning`, `deprecationNotice`, `api_retry`.
 
 ## 8. Process lifecycle and cleanup
 
@@ -295,7 +297,7 @@ Each phase ends with QA, native smoke on macOS, Linux and Windows, and human app
 | **P1 Codex engine** (built 2026-12-14, `engine/codex.rs`) | app-server per account, thread per chat, turns, streaming, approvals, questions, interrupt, resume, models, usage, quota; remove `codex exec`; move `usage.rs`'s app-server calls onto the engine; runtime mode picker, effort, Plan, tokens per reply | G1: replay fixtures pass in CI; native turn, deny, interrupt, resume on all three systems |
 | **P2 Claude engine** (built 2026-12-14, `engine/claude.rs`) | control protocol on the persistent process: `initialize`, `set_permission_mode`, `interrupt` (instead of kill); model and effort by restart with `--resume` (§4.2), `can_use_tool` over stdio replacing the MCP helper, plan mode and `ExitPlanMode` | G2: allow, allow for session, deny, question and plan exit work natively on all three systems; `chat_permission.rs` removed |
 | **P3 Background work** (built 2026-12-14) | Codex background terminals (experimental API), Claude tasks and `stop_task`, task panel, reaper rule | G3: every started task or terminal is listed and stoppable, and none survives chat close |
-| **P4 Thread operations** | steer, fork, revert, compact, rename, MCP status and reconnect | G4: replay fixtures per operation |
+| **P4 Thread operations** (built 2026-12-14) | steer, fork, revert, compact, rename, MCP status and reconnect | G4: replay fixtures per operation |
 | **P5 Sign-in in-band** | onboarding and accounts use `account/read` / `initialize`; Codex sign-in through `account/login/start` / `account/login/completed` / `account/login/cancel` instead of `codex login` on a PTY | G5: Codex sign-in, cancel and a pasted-code-free browser flow on all three systems; Claude sign-in unchanged (`claude auth login`) |
 
 Files touched per phase (expected): `crates/orkivo-core/src/engine/*` (new), `cli_chat.rs`, `chat_permission.rs` (P2, maybe removed), `lib.rs` exports, `apps/desktop/src-tauri/src/lib.rs` (commands), `apps/desktop/src/Chats.tsx` and new components for mode picker, approvals, task panel, `usage.rs` (quota source), docs and ADRs.
@@ -354,6 +356,10 @@ Native, no quota (no model call), Claude Code 2.1.332: the argv of §4.2 without
 ### G3, 2026-12-14, macOS arm64
 
 Spike (quota approved), Claude Code 2.1.332 with `haiku` and codex-cli 0.177.4: the frames in §6.6 were seen as listed; `stop_task` and `terminate` ended the commands; a Claude background task that ended while the process waited made Claude reply by itself; closing Claude's stdin with a live task did not end Claude within 10 s, and the task outlived a kill of `claude` alone. Replay tests (in CI): Claude tasks listed, only a listed task stopped, a reply Claude started while waiting kept and its tool request denied (`claude/tasks.ndjson`); Codex list, terminate, clean and a Codex without the API (`codex/terminals.ndjson`); the fake Claude CLI on Unix saves a self-started reply before the next message. Native through Orkivo's code (ignored by default, use quota): `native_claude_tasks` (Claude Code 2.1.332, `haiku`): a background `sleep` listed, ended by `stop_task` with the list following, another one ended by closing the chat's waiting process, passed in 19.8 s; `native_codex_terminals` (codex-cli 0.177.4): a `sleep` left running listed, ended by `terminate`, another one ended with the engine, passed in 26.6 s; no `sleep` was left afterwards. Linux and Windows native: not run.
+
+### G4, 2026-12-14, macOS arm64
+
+Decisions (human, 2026-12-14): all of P4 in one batch; revert restores Claude's file changes too (Codex: conversation only); a message sent while a reply runs joins it. Spike (quota approved), Claude Code 2.1.332 with `haiku` and codex-cli 0.177.4: the frames in §6.2, §6.4 and §6.5 were seen as listed. Claude's streamed message uuids are the session transcript's; `rewind_files` restored `a.txt` in the running process and answered "No file checkpoint found" after a restart; a truncating fork resumed at the right reply; it failed with "No message found" after a `/compact`, which is why Orkivo falls back to a recap there. File checkpoints need `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true`, set on every Claude process. Replay tests (in CI): `codex/thread_ops.ndjson` (resume, steer, compact, fork, revert, name, MCP status and reload), `claude/steer_compact.ndjson` (queued message, uuids, `/compact`), a scripted Claude for `rename_session`, `mcp_status`, `mcp_reconnect` and `rewind_files` through a waiting process, and `cli_chat` tests for revert and fork (ids, recap fallback, compaction, steered Codex turns). UI: Fork and Go back on replies, a send button to the running reply, Compact, MCP status with Reconnect, Rename on the chat tab. Native through Orkivo's code (ignored by default, use quota): `native_claude_thread_ops` (Claude Code 2.1.332, `haiku`): a queued message answered after the running reply, `rewind_files` restoring `a.txt` from "two" to "one", a fork resumed at the first reply (it remembered "done1", new session id), and `/compact`, passed in 21.5 s; `native_codex_thread_ops` (codex-cli 0.177.4): steer, fork before the second turn (remembered "one"), revert before the steered turn (remembered "two"), compaction, rename and MCP status, passed in 36.3 s. Linux and Windows native: not run.
 
 ## 14. Decisions (human, 2026-12-14)
 

@@ -20,6 +20,13 @@ pub struct TaskInfo {
     pub label: String,
 }
 
+/// An MCP server of a running CLI and its connection state as the CLI reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct McpServer {
+    pub name: String,
+    pub status: String,
+}
+
 /// A task id from the UI: what both CLIs hand out (Claude `bq0dt1dyp`, Codex `69790`).
 pub fn check_task_id(id: &str) -> crate::Result<&str> {
     let ok = !id.is_empty()

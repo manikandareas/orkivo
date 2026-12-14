@@ -69,7 +69,7 @@ export interface Account {
   isDefault: boolean;
 }
 /** A chat (ADR 0020): one provider CLI run per message, with the account's login. */
-export interface ChatStep { kind: "read" | "edit" | "search" | "web" | "command" | "tool"; label: string }
+export interface ChatStep { kind: "read" | "edit" | "search" | "web" | "command" | "tool" | "compact"; label: string }
 /** Claude only: where the time before a reply's first output went. */
 export interface ChatWait { startMs: number; modelMs: number; mcp: string[]; retries: number; reason: string | null }
 /** How much a chat's agent may do without asking (ADR 0024); Codex chats follow it. */
@@ -78,7 +78,9 @@ export type RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "
 export type ChatTask = { id: string; label: string };
 /** Tokens one reply used (Codex reports them). */
 export interface TokenUsage { input: number; cachedInput: number; output: number; reasoning: number }
-export interface ChatMsg { role: "user" | "assistant"; text: string; steps: ChatStep[]; error: string | null; attachments?: string[]; wait?: ChatWait; usage?: TokenUsage }
+export interface ChatMsg { role: "user" | "assistant"; text: string; steps: ChatStep[]; error: string | null; attachments?: string[]; wait?: ChatWait; usage?: TokenUsage;
+  /** Where the provider can revert or fork to (Codex turn id, Claude message uuid). */
+  turnId?: string }
 export interface CliChat {
   id: string;
   provider: ProviderKind;
@@ -93,7 +95,7 @@ export interface CliChat {
   runtimeMode?: RuntimeMode;
   /** Reasoning effort; "" or missing = the model's default. */
   effort?: string;
-  /** Codex plans and changes nothing until this is off. */
+  /** The AI plans and changes nothing until this is off. */
   plan?: boolean;
   updatedAt: number;
   messages: ChatMsg[];
@@ -105,7 +107,11 @@ export type CliChatEvent =
   | { kind: "waiting"; text: string | null }
   | { kind: "step"; step: ChatStep }
   /** The AI asks to do something; answer with `chatPermission`. */
-  | { kind: "permission"; id: string; tool: string; step: ChatStep; detail: string; questions?: AgentQuestion[] };
+  | { kind: "permission"; id: string; tool: string; step: ChatStep; detail: string; questions?: AgentQuestion[] }
+  /** A message sent with `chatSteer` reached the AI: the reply so far ends, the message follows, a new reply starts. */
+  | { kind: "steer"; text: string };
+/** An MCP server of the chat's running CLI and its state as the CLI names it. */
+export interface McpServerStatus { name: string; status: string }
 /** One question of Claude's AskUserQuestion tool. */
 export interface AgentQuestion { question: string; header?: string; multiSelect?: boolean; options?: { label: string; description?: string }[] }
 export interface DbhubTarget {
@@ -504,6 +510,22 @@ export const api = {
   /** `answers` (question → answer) replies to AskUserQuestion. */
   chatPermission: (id: string, allow: boolean, answers?: Record<string, string>) => invoke<void>("chat_permission", { id, allow, answers: answers ?? null }),
   chatStop: (id: string) => invoke<void>("chat_stop", { id }),
+  /** Sends a message to the chat's running reply. */
+  chatSteer: (id: string, text: string) => invoke<void>("chat_steer", { id, text }),
+  /** Compacts the conversation in the provider, streamed like a reply. */
+  chatCompact: (id: string, onEvent: (e: CliChatEvent) => void) => {
+    const ch = new Channel<CliChatEvent>();
+    ch.onmessage = onEvent;
+    return invoke<CliChat>("chat_compact", { id, onEvent: ch });
+  },
+  /** Goes back to reply `index`; `filesRestored` (Claude) says whether its file changes were undone. */
+  chatRevert: (id: string, index: number) => invoke<{ chat: CliChat; filesRestored: boolean | null }>("chat_revert", { id, index }),
+  /** A new chat continuing from reply `index`. */
+  chatFork: (id: string, index: number) => invoke<CliChat>("chat_fork", { id, index }),
+  chatRename: (id: string, title: string) => invoke<CliChat>("chat_rename", { id, title }),
+  /** null while no CLI runs for the chat. */
+  chatMcpStatus: (id: string) => invoke<McpServerStatus[] | null>("chat_mcp_status", { id }),
+  chatMcpReconnect: (id: string, name: string) => invoke<void>("chat_mcp_reconnect", { id, name }),
   /** Preview URL of a page, image or PDF in a chat's folder (relative, or absolute inside it). */
   chatFilePreview: (id: string, path: string) => invoke<string>("chat_file_preview", { id, path }),
   /** The chat folder's CLAUDE.md / AGENTS.md: instructions every chat in that folder reads. */

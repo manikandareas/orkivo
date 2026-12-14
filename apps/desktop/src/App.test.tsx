@@ -63,6 +63,8 @@ let updateError: unknown;
 let usageSnapshots: UsageSnapshot[];
 let usageError: unknown;
 let chatTasks: { id: string; label: string }[];
+// The running reply's events, for a message sent to it (chat_steer).
+let steerTo: ((e: unknown) => void) | null = null;
 const profile = { id: "p1", providerKind: "claudeCode", label: "Claude Code", executablePath: "/real/claude", createdAt: "", updatedAt: "" } as ConnectionProfile;
 const folderWs = { id: "w1", name: "Repo", rootPath: "/src/repo", category: null, createdAt: "", updatedAt: "" };
 const rec = (id: string, state: SessionRecord["state"], exitCode: number | null = null): SessionRecord => ({
@@ -354,9 +356,41 @@ beforeEach(() => {
         return !document.hasFocus();
       case "chat_pick_files":
         return ["/home/u/notes.txt"];
+      case "chat_steer":
+        steerTo?.({ kind: "steer", text: (args as { text: string }).text });
+        return null;
+      case "chat_revert":
+        return { chat: { id: "c1", provider: "claudeCode", accountId: null, model: "", folder: "/data/chats/files/c1", title: "t", session: "s1", resumeAt: "a1", updatedAt: 4,
+          messages: [{ role: "user", text: "count", steps: [], error: null, turnId: "u1" }, { role: "assistant", text: "1 2", steps: [], error: null, turnId: "a1" }] }, filesRestored: false };
+      case "chat_fork":
+        return { id: "c2", provider: "claudeCode", accountId: null, model: "", folder: "/data/chats/files/c1", title: "t (fork)", session: "s1", resumeAt: "a1", updatedAt: 4, messages: [] };
+      case "chat_compact":
+        return { id: "c1", provider: "claudeCode", accountId: null, model: "", folder: "/data/chats/files/c1", title: "t", session: "s1", updatedAt: 5,
+          messages: [{ role: "assistant", text: "", steps: [{ kind: "compact", label: "Compacted the conversation" }], error: null }] };
+      case "chat_mcp_status":
+        return [{ name: "docs", status: "connected" }, { name: "db", status: "failed" }];
+      case "chat_mcp_reconnect":
+        return null;
+      case "chat_rename":
+        return { id: "c1", provider: "claudeCode", accountId: null, model: "", folder: "/data/chats/files/c1", title: (args as { title: string }).title, session: "s1", updatedAt: 6, messages: [] };
       case "chat_send": {
         if (cliGone) throw cliGoneError;
         const { text, onEvent } = args as { text: string; onEvent: { onmessage: (e: unknown) => void } };
+        if (text === "count") {
+          onEvent.onmessage({ kind: "text", text: "1 2" });
+          steerTo = (e) => onEvent.onmessage(e);
+          // Ends once a message was sent to it, as a steered turn does.
+          return new Promise((resolve) => {
+            const timer = setInterval(() => {
+              if (!calls.some((c) => c.cmd === "chat_steer")) return;
+              clearInterval(timer);
+              onEvent.onmessage({ kind: "text", text: "STEERED" });
+              setTimeout(() => resolve({ id: "c1", provider: "claudeCode", accountId: null, model: "", folder: "/data/chats/files/c1", title: "t", session: "s1", updatedAt: 3, messages: [
+                { role: "user", text: "count", steps: [], error: null, turnId: "u1" }, { role: "assistant", text: "1 2", steps: [], error: null, turnId: "a1" },
+                { role: "user", text: "stop", steps: [], error: null, turnId: "u2" }, { role: "assistant", text: "STEERED", steps: [], error: null, turnId: "a2" }] }), 50);
+            }, 10);
+          });
+        }
         if (text === "slow") {
           onEvent.onmessage({ kind: "waiting", text: "Claude is trying again (overloaded, 529)" });
           return new Promise((resolve) => setTimeout(() => resolve({ id: "c1", provider: "claudeCode", accountId: null, model: "", folder: "/data/chats/files/c1", title: "t", session: "s1", updatedAt: 3,
@@ -1481,13 +1515,8 @@ test("Chats: Claude Code default login is preselected; the first message starts 
   // Claude chats have the same permission modes and Plan as Codex chats.
   expect(screen.getByRole("combobox", { name: "Permissions" })).toHaveValue("approval-required");
   expect(screen.getByRole("button", { name: "Plan" })).toBeVisible();
-  // Commands the AI left running show as Tasks, each with Stop; none means no button.
+  // No commands left running: no Tasks button.
   expect(screen.queryByRole("button", { name: /^Tasks/ })).toBeNull();
-  chatTasks = [{ id: "b1", label: "npm run dev" }, { id: "b2", label: "tail -f log" }];
-  await user.click(await screen.findByRole("button", { name: "Tasks 2" }, { timeout: 4000 }));
-  await user.click(within(screen.getByRole("list", { name: "Running tasks" })).getByRole("button", { name: "Stop npm run dev" }));
-  expect(calls.find((c) => c.cmd === "chat_task_stop")?.args).toEqual({ id: "c1", taskId: "b1" });
-  expect(await screen.findByRole("button", { name: "Tasks 1" })).toBeVisible();
   // The account can be switched in a running chat too, from the same menu, which says what switching does.
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   await user.click(chatPicker);
@@ -1664,6 +1693,68 @@ test("a click on a web link opens it in the default browser", async () => {
   expect(fireEvent.click(link.firstElementChild!)).toBe(false);
   link.remove();
   await waitFor(() => expect(calls.find((c) => c.cmd === "open_link")?.args).toEqual({ url: "https://example.com/a?b=1" }));
+});
+
+test("Chats: a message joins the running reply; replies can be forked or gone back to; compact, MCP status and rename", async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(within(screen.getByRole("navigation", { name: "Main" })).getByRole("button", { name: "Chats" }));
+  await user.click(await screen.findByRole("button", { name: /Choose folder/ }));
+  await user.type(screen.getByRole("textbox", { name: "Message" }), "count");
+  await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
+  await user.click(screen.getByRole("button", { name: "Send" }));
+  // While it replies, a message goes to the running reply; the reply so far and the message move into the chat.
+  expect(await screen.findByText("1 2")).toBeVisible();
+  await user.type(await screen.findByRole("textbox", { name: "Message" }), "stop{Enter}");
+  expect(calls.find((c) => c.cmd === "chat_steer")?.args).toEqual({ id: "c1", text: "stop" });
+  expect(await screen.findByText("STEERED")).toBeVisible();
+  const log = screen.getByRole("log", { name: "Messages" });
+  await waitFor(() => expect(within(log).getAllByRole("article").map((a) => a.textContent)).toEqual(
+    expect.arrayContaining(["count", "stop"])));
+  // Saved replies offer Fork; earlier ones also Go back.
+  await waitFor(() => expect(within(log).getAllByRole("button", { name: /Fork/ })).toHaveLength(2));
+  expect(within(log).getAllByRole("button", { name: /Go back here/ })).toHaveLength(1);
+  await user.click(within(log).getByRole("button", { name: /Go back here/ }));
+  expect(calls.some((c) => c.cmd === "chat_revert")).toBe(false);
+  await user.click(await screen.findByRole("button", { name: "Go back" }));
+  expect(calls.find((c) => c.cmd === "chat_revert")?.args).toEqual({ id: "c1", index: 1 });
+  expect(await screen.findByText(/the files could not be restored/)).toBeVisible();
+  expect(screen.queryByText("STEERED")).toBeNull();
+  await user.click(within(log).getByRole("button", { name: /Fork/ }));
+  expect(calls.find((c) => c.cmd === "chat_fork")?.args).toEqual({ id: "c1", index: 1 });
+  // The fork opens in a tab of its own (New chat, this chat, the fork).
+  await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(3));
+  // Compact, MCP status with reconnect, and rename, back in this chat.
+  await user.click(screen.getAllByRole("tab").find((t) => t.textContent === "t")!);
+  await user.click(await screen.findByRole("button", { name: "Compact" }));
+  expect(calls.find((c) => c.cmd === "chat_compact")?.args).toMatchObject({ id: "c1" });
+  expect(await screen.findByText("Compacted the conversation")).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "MCP status" }));
+  const servers = await screen.findByRole("list", { name: "MCP servers" });
+  expect(within(servers).getByText("failed")).toBeVisible();
+  await user.click(within(servers).getByRole("button", { name: "Reconnect db" }));
+  expect(calls.find((c) => c.cmd === "chat_mcp_reconnect")?.args).toEqual({ id: "c1", name: "db" });
+  await user.keyboard("{Escape}");
+  await user.click(screen.getByRole("button", { name: "Rename chat" }));
+  const name = await screen.findByRole("textbox", { name: "Chat name" });
+  await user.clear(name);
+  await user.type(name, "Budget review{Enter}");
+  expect(calls.find((c) => c.cmd === "chat_rename")?.args).toEqual({ id: "c1", title: "Budget review" });
+});
+
+test("Chats: commands the AI left running show as Tasks, each with Stop", async () => {
+  chatTasks = [{ id: "b1", label: "npm run dev" }, { id: "b2", label: "tail -f log" }];
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(within(screen.getByRole("navigation", { name: "Main" })).getByRole("button", { name: "Chats" }));
+  await user.click(await screen.findByRole("button", { name: /Choose folder/ }));
+  await user.type(screen.getByRole("textbox", { name: "Message" }), "start the dev server");
+  await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
+  await user.click(screen.getByRole("button", { name: "Send" }));
+  await user.click(await screen.findByRole("button", { name: "Tasks 2" }));
+  await user.click(within(screen.getByRole("list", { name: "Running tasks" })).getByRole("button", { name: "Stop npm run dev" }));
+  expect(calls.find((c) => c.cmd === "chat_task_stop")?.args).toEqual({ id: "c1", taskId: "b1" });
+  expect(await screen.findByRole("button", { name: "Tasks 1" })).toBeVisible();
 });
 
 test("a slow reply says what it is waiting for, and afterwards where the time went", async () => {

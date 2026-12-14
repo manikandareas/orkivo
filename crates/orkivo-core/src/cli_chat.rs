@@ -4,7 +4,7 @@
 //! process per chat on its control protocol), Codex in `engine::codex` (`codex app-server`), with
 //! the chat's runtime mode. Each chat is a JSON file in Orkivo's data folder.
 
-use crate::engine::{RuntimeMode, TaskInfo, check_task_id};
+use crate::engine::{McpServer, RuntimeMode, TaskInfo, check_task_id};
 use crate::engine::{claude, codex};
 use crate::inventory::cli_command;
 use crate::plain_path;
@@ -16,12 +16,20 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 pub use tokio_util::sync::CancellationToken;
 
 /// The user's answer to a request: `None` denies; `Some(answers)` allows, where `answers` (an
 /// object of question → answer, or null) is added to the input of a question tool.
 pub type Reply = Option<Value>;
+
+/// A message for the running reply, and where to say whether the AI got it.
+pub(crate) type Steer = (String, oneshot::Sender<Result<()>>);
+pub(crate) type SteerRx = mpsc::Receiver<Steer>;
+
+/// Replies running now, by chat id: where a message sent meanwhile goes (`steer`).
+static STEERS: std::sync::LazyLock<Mutex<HashMap<String, mpsc::Sender<Steer>>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// Requests waiting for the user's answer in a chat, by request id.
 pub(crate) static PENDING: std::sync::LazyLock<Mutex<HashMap<String, oneshot::Sender<Reply>>>> =
@@ -95,6 +103,10 @@ pub struct Chat {
     pub title: String,
     /// Provider session (Claude) or thread (Codex) id, set after the first reply.
     pub session: Option<String>,
+    /// Claude only: the next process resumes `session` up to this message and forks it (after a
+    /// revert or in a fork); cleared once Claude reports the new session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_at: Option<String>,
     /// Claude only: skip the account's MCP servers, which delay a new process's first reply.
     #[serde(default)]
     pub mcp_off: bool,
@@ -133,7 +145,14 @@ pub struct Message {
     /// Tokens the reply used, where the provider reports them (Codex).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
+    /// Where the provider can revert or fork to: a Codex turn id (on replies), or a Claude
+    /// message uuid (the reply's last assistant message, or the user message).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
 }
+
+/// Step kind of the marker a compaction leaves in the chat.
+pub const COMPACT_STEP: &str = "compact";
 
 /// Tokens one reply used, summed over the model calls it made.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -185,6 +204,11 @@ pub enum ChatEvent {
         step: Step,
     },
     /// The AI wants to do something that needs the user's OK; answer with `answer_permission`.
+    /// A message the user sent while the reply ran now goes to the AI: the reply so far ends
+    /// here, the message follows it, and a new reply starts.
+    Steer {
+        text: String,
+    },
     Permission {
         id: String,
         tool: String,
@@ -480,6 +504,7 @@ pub fn create(
         folder: plain_path(&folder.to_string_lossy()).to_owned(),
         title: "New chat".into(),
         session: None,
+        resume_at: None,
         mcp_off: false,
         runtime_mode: RuntimeMode::default(),
         effort: String::new(),
@@ -572,7 +597,7 @@ pub async fn send(
         store,
         &mut chat,
         home,
-        &prompt,
+        Some(&prompt),
         extra.as_deref(),
         cancel,
         &mut reply,
@@ -588,22 +613,308 @@ pub async fn send(
     Ok(chat)
 }
 
+/// Compacts the chat's conversation in the provider (docs §6.4), streamed like a reply. The chat
+/// keeps a marker message; later replies continue from the summary.
+pub async fn compact(
+    store: &Store,
+    dir: &Path,
+    id: &str,
+    home: Option<&str>,
+    cancel: &CancellationToken,
+    mut emit: impl FnMut(ChatEvent),
+) -> Result<Chat> {
+    let mut chat = get(dir, id)?;
+    if chat.session.is_none() {
+        return Err(Error::InvalidInput(
+            "There is nothing to compact yet.".into(),
+        ));
+    }
+    fix_folder(&mut chat);
+    validate_dir(&chat.folder)?;
+    let mut reply = Message {
+        role: "assistant".into(),
+        ..Default::default()
+    };
+    let outcome = run(
+        store, &mut chat, home, None, None, cancel, &mut reply, &mut emit,
+    )
+    .await;
+    match outcome {
+        Err(e) => reply.error = Some(e.to_string()),
+        Ok(()) => {
+            // Claude reports nothing that marks it in the reply.
+            if !reply.steps.iter().any(|s| s.kind == COMPACT_STEP) {
+                reply.steps.push(Step {
+                    kind: COMPACT_STEP.into(),
+                    label: "Compacted the conversation".into(),
+                });
+            }
+            reply.text.clear();
+        }
+    }
+    chat.messages.push(reply);
+    chat.updated_at = now_ms();
+    save(dir, &chat)?;
+    Ok(chat)
+}
+
+/// Sends a message to the chat's running reply (docs §6.2). The reply so far, then the message,
+/// are saved when the AI takes it.
+pub async fn steer(id: &str, text: &str) -> Result<()> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > MAX_PROMPT {
+        return Err(Error::InvalidInput(
+            "Write a message (at most 100 KB).".into(),
+        ));
+    }
+    let tx = STEERS
+        .lock()
+        .unwrap()
+        .get(check_id(id)?)
+        .cloned()
+        .ok_or(Error::NotRunning)?;
+    let (done, answer) = oneshot::channel();
+    tx.send((text.to_owned(), done))
+        .await
+        .map_err(|_| Error::NotRunning)?;
+    answer.await.map_err(|_| Error::NotRunning)?
+}
+
+/// Keeps a chat's steer channel registered while its reply runs.
+struct Steering(String);
+
+impl Drop for Steering {
+    fn drop(&mut self) {
+        STEERS.lock().unwrap().remove(&self.0);
+    }
+}
+
+/// One reply (`prompt`), or a compaction (`None`).
 #[allow(clippy::too_many_arguments)] // one turn's inputs; grouping them adds nothing.
 async fn run(
     store: &Store,
     chat: &mut Chat,
     home: Option<&str>,
-    text: &str,
+    prompt: Option<&str>,
     extra_dir: Option<&str>,
     cancel: &CancellationToken,
     reply: &mut Message,
     emit: &mut impl FnMut(ChatEvent),
 ) -> Result<()> {
+    let (tx, mut steer) = mpsc::channel(4);
+    STEERS.lock().unwrap().insert(chat.id.clone(), tx);
+    let _steering = Steering(chat.id.clone());
     if chat.provider == ProviderKind::Codex {
         let engine = codex::engine(store, home).await?;
-        return engine.turn(chat, text, cancel, reply, emit).await;
+        return engine
+            .turn(chat, prompt, cancel, &mut steer, reply, emit)
+            .await;
     }
-    claude::turn(store, chat, home, text, extra_dir, cancel, reply, emit).await
+    let (text, user) = match prompt {
+        Some(p) => (p, true),
+        None => ("/compact", false),
+    };
+    claude::turn(
+        store, chat, home, text, user, extra_dir, cancel, &mut steer, reply, emit,
+    )
+    .await
+}
+
+/// Where a revert or fork to reply `index` goes in the provider: the reply's own id, and the
+/// first later user message and reply ids. Refused for a reply that is not the end of its turn.
+struct Cut<'a> {
+    at: Option<&'a str>,
+    next_user: Option<&'a str>,
+    next_reply: Option<&'a str>,
+}
+
+fn cut(chat: &Chat, index: usize) -> Result<Cut<'_>> {
+    let m = chat
+        .messages
+        .get(index)
+        .filter(|m| m.role == "assistant")
+        .ok_or_else(|| Error::InvalidInput("Pick a reply.".into()))?;
+    let later = &chat.messages[index + 1..];
+    let id_of = |role: &str| {
+        later
+            .iter()
+            .find(|m| m.role == role)
+            .and_then(|m| m.turn_id.as_deref())
+    };
+    let c = Cut {
+        at: m.turn_id.as_deref(),
+        next_user: id_of("user"),
+        next_reply: id_of("assistant"),
+    };
+    if chat.provider == ProviderKind::Codex && c.at.is_some() && c.next_reply == c.at {
+        return Err(Error::InvalidInput(
+            "Pick the end of that reply: a message sent while it ran belongs to it.".into(),
+        ));
+    }
+    Ok(c)
+}
+
+/// A compaction after reply `index`: Claude cannot resume before it.
+fn compacted_after(chat: &Chat, index: usize) -> bool {
+    chat.messages[index + 1..]
+        .iter()
+        .any(|m| m.steps.iter().any(|s| s.kind == COMPACT_STEP))
+}
+
+/// What a revert did; `files_restored` is for Claude: `None` when no files needed it.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reverted {
+    pub chat: Chat,
+    pub files_restored: Option<bool>,
+}
+
+/// Goes back to reply `index` (docs §6.4): later messages are removed and the AI forgets them.
+/// Claude also restores the files it changed since, while its process runs (decision
+/// 2026-12-14); Codex keeps the files. Without provider ids the next message starts a new
+/// session with a recap of what is left.
+pub async fn revert(
+    store: &Store,
+    dir: &Path,
+    id: &str,
+    home: Option<&str>,
+    index: usize,
+) -> Result<Reverted> {
+    let mut chat = get(dir, id)?;
+    let c = cut(&chat, index)?;
+    let (at, next_user, next_reply) = (
+        c.at.map(str::to_owned),
+        c.next_user.map(str::to_owned),
+        c.next_reply.map(str::to_owned),
+    );
+    let mut files_restored = None;
+    match chat.provider {
+        ProviderKind::Codex => match (at, next_reply) {
+            (Some(_), Some(before)) if chat.session.is_some() => {
+                codex::engine(store, home)
+                    .await?
+                    .revert(&mut chat, &before)
+                    .await?;
+            }
+            (_, None) => {}
+            _ => chat.session = None,
+        },
+        ProviderKind::ClaudeCode => {
+            if let Some(user) = &next_user {
+                files_restored = Some(claude::rewind(&chat.id, user).await);
+            }
+            // The next message starts a process that resumes up to the reply and forks.
+            claude::close_idle(Some(&chat.id));
+            match at {
+                Some(at) if chat.session.is_some() && !compacted_after(&chat, index) => {
+                    chat.resume_at = Some(at);
+                }
+                _ => chat.session = None,
+            }
+        }
+    }
+    chat.messages.truncate(index + 1);
+    chat.updated_at = now_ms();
+    save(dir, &chat)?;
+    Ok(Reverted {
+        chat,
+        files_restored,
+    })
+}
+
+/// A new chat with the messages up to reply `index`, continuing from there in a new provider
+/// session or thread; the files are shared.
+pub async fn fork(
+    store: &Store,
+    dir: &Path,
+    id: &str,
+    home: Option<&str>,
+    index: usize,
+) -> Result<Chat> {
+    let mut chat = get(dir, id)?;
+    let c = cut(&chat, index)?;
+    let (at, next_reply) = (c.at.map(str::to_owned), c.next_reply.map(str::to_owned));
+    let mut forked = Chat {
+        id: uuid::Uuid::new_v4().to_string(),
+        title: format!("{} (fork)", chat.title)
+            .chars()
+            .take(TITLE_CHARS + 7)
+            .collect(),
+        messages: chat.messages[..=index].to_vec(),
+        updated_at: now_ms(),
+        resume_at: None,
+        ..chat.clone()
+    };
+    match chat.provider {
+        ProviderKind::Codex => {
+            forked.session = match (&at, chat.session.is_some()) {
+                (Some(_), true) => Some(
+                    codex::engine(store, home)
+                        .await?
+                        .fork(&mut chat, next_reply.as_deref())
+                        .await?,
+                ),
+                _ => None,
+            };
+        }
+        ProviderKind::ClaudeCode => match at {
+            Some(at) if chat.session.is_some() && !compacted_after(&chat, index) => {
+                forked.resume_at = Some(at);
+            }
+            _ => forked.session = None,
+        },
+    }
+    save(dir, &forked)?;
+    Ok(forked)
+}
+
+/// Renames the chat; the provider's own list follows while its CLI runs.
+pub async fn rename(dir: &Path, id: &str, home: Option<&str>, title: &str) -> Result<Chat> {
+    let title = title.trim();
+    if title.is_empty() || title.chars().count() > 200 || title.contains(['\n', '\r']) {
+        return Err(Error::InvalidInput(
+            "Use one line of at most 200 characters.".into(),
+        ));
+    }
+    let mut chat = get(dir, id)?;
+    chat.title = title.to_owned();
+    save(dir, &chat)?;
+    if let Some(session) = &chat.session {
+        // Best effort: the provider's list is a convenience, Orkivo's title is what counts.
+        let _ = match chat.provider {
+            ProviderKind::Codex => codex::rename(home, session, title).await,
+            ProviderKind::ClaudeCode => claude::rename(&chat.id, session, title).await,
+        };
+    }
+    Ok(chat)
+}
+
+/// The MCP servers of the chat's running CLI; `None` while none runs for it.
+pub async fn mcp_status(
+    dir: &Path,
+    id: &str,
+    home: Option<&str>,
+) -> Result<Option<Vec<McpServer>>> {
+    let chat = get(dir, id)?;
+    match chat.provider {
+        ProviderKind::Codex => codex::mcp_status(home).await,
+        ProviderKind::ClaudeCode => match claude::mcp_status(&chat.id).await {
+            Err(Error::NotRunning) => Ok(None),
+            other => other.map(Some),
+        },
+    }
+}
+
+/// Connects an MCP server of the chat's running CLI again (Codex reloads all of them).
+pub async fn mcp_reconnect(dir: &Path, id: &str, home: Option<&str>, name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 100 || name.contains(['\n', '\r']) {
+        return Err(Error::InvalidInput("invalid MCP server name".into()));
+    }
+    let chat = get(dir, id)?;
+    match chat.provider {
+        ProviderKind::Codex => codex::mcp_reload(home).await,
+        ProviderKind::ClaudeCode => claude::mcp_reconnect(&chat.id, name).await,
+    }
 }
 
 /// Background terminals (Codex) or tasks (Claude) still running for the chat (docs §6.6).
@@ -668,6 +979,7 @@ mod tests {
             folder: "/data/chat".into(),
             title: "t".into(),
             session: session.map(Into::into),
+            resume_at: None,
             mcp_off: false,
             runtime_mode: RuntimeMode::default(),
             effort: String::new(),
@@ -746,6 +1058,108 @@ mod tests {
         let old = serde_json::from_value::<Chat>(old).unwrap();
         assert!(!old.mcp_off);
         assert_eq!(old.runtime_mode, RuntimeMode::ApprovalRequired);
+    }
+
+    #[tokio::test]
+    async fn revert_and_fork_go_back_to_a_reply_or_restart_with_a_recap() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("db")).await.unwrap();
+        let dir = data.path();
+        let msg = |role: &str, text: &str, id: Option<&str>| Message {
+            role: role.into(),
+            text: text.into(),
+            turn_id: id.map(Into::into),
+            ..Default::default()
+        };
+        let mut c = chat(ProviderKind::ClaudeCode, Some("s1"), "");
+        c.messages = vec![
+            msg("user", "one", Some("u1")),
+            msg("assistant", "1", Some("a1")),
+            msg("user", "two", Some("u2")),
+            msg("assistant", "2", Some("a2")),
+        ];
+        save(dir, &c).unwrap();
+
+        // Claude: resume up to the reply and fork; no process runs, so no files came back.
+        let r = revert(&store, dir, &c.id, None, 1).await.unwrap();
+        assert_eq!(r.chat.messages.len(), 2);
+        assert_eq!(
+            (r.chat.session.as_deref(), r.chat.resume_at.as_deref()),
+            (Some("s1"), Some("a1"))
+        );
+        assert_eq!(r.files_restored, Some(false));
+        assert_eq!(get(dir, &c.id).unwrap(), r.chat);
+        assert!(
+            revert(&store, dir, &c.id, None, 0).await.is_err(),
+            "a user message"
+        );
+
+        // A fork is a new chat continuing from the reply; the original is unchanged.
+        save(dir, &c).unwrap();
+        let f = fork(&store, dir, &c.id, None, 1).await.unwrap();
+        assert_ne!(f.id, c.id);
+        assert_eq!((f.messages.len(), f.resume_at.as_deref()), (2, Some("a1")));
+        assert_eq!(f.title, "t (fork)");
+        assert_eq!(get(dir, &c.id).unwrap().messages.len(), 4);
+
+        // After a compaction, or without ids, the next message starts over with a recap.
+        let mut compacted = c.clone();
+        compacted.messages.push(Message {
+            role: "assistant".into(),
+            steps: vec![Step {
+                kind: COMPACT_STEP.into(),
+                label: "Compacted the conversation".into(),
+            }],
+            ..Default::default()
+        });
+        save(dir, &compacted).unwrap();
+        let r = revert(&store, dir, &c.id, None, 1).await.unwrap();
+        assert_eq!((r.chat.session, r.chat.resume_at), (None, None));
+
+        // Codex: a message sent while a reply ran belongs to its turn.
+        let mut x = chat(ProviderKind::Codex, Some("t1"), "");
+        x.messages = vec![
+            msg("user", "count", None),
+            msg("assistant", "1 2", Some("u3")),
+            msg("user", "stop", Some("u3")),
+            msg("assistant", "STEERED", Some("u3")),
+        ];
+        save(dir, &x).unwrap();
+        let e = revert(&store, dir, &x.id, None, 1).await.unwrap_err();
+        assert!(e.to_string().contains("end of that reply"), "{e}");
+        // The last reply: nothing later to drop, so Codex is not asked.
+        assert_eq!(
+            revert(&store, dir, &x.id, None, 3)
+                .await
+                .unwrap()
+                .chat
+                .messages
+                .len(),
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_and_steer_check_their_input() {
+        let data = tempfile::tempdir().unwrap();
+        let c = chat(ProviderKind::ClaudeCode, None, "");
+        save(data.path(), &c).unwrap();
+        let r = rename(data.path(), &c.id, None, "  Budget review ")
+            .await
+            .unwrap();
+        assert_eq!(get(data.path(), &c.id).unwrap().title, "Budget review");
+        assert_eq!(r.title, "Budget review");
+        assert!(
+            rename(data.path(), &c.id, None, "two\nlines")
+                .await
+                .is_err()
+        );
+        assert!(rename(data.path(), &c.id, None, "  ").await.is_err());
+        assert_eq!(
+            steer(&c.id, "more").await.unwrap_err().code(),
+            Error::NotRunning.code()
+        );
+        assert!(steer(&c.id, " ").await.is_err());
     }
 
     #[test]

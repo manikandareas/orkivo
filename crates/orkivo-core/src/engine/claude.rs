@@ -2,15 +2,15 @@
 //! chat on stream-json with the control protocol, kept between replies (ADR 0020). Approvals and
 //! questions arrive as `can_use_tool` and are answered in the chat; the runtime mode and Plan
 //! switch through `set_permission_mode`; Stop interrupts the turn and keeps the process.
-use super::{RuntimeMode, TaskInfo, version, wire};
-use crate::cli_chat::{CHART_HINT, Chat, ChatEvent, Message, PENDING, Reply, Step, Wait};
+use super::{McpServer, RuntimeMode, TaskInfo, version, wire};
+use crate::cli_chat::{CHART_HINT, Chat, ChatEvent, Message, PENDING, Reply, SteerRx, Step, Wait};
 use crate::inventory::cli_command;
 use crate::provider::ProviderKind;
 use crate::storage::Store;
 use crate::usage::UsageLimit;
 use crate::{Error, Result};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -24,6 +24,8 @@ const DETAIL_CHARS: usize = 4000;
 const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How long a control request (initialize, mode change) may take.
 const CALL: Duration = Duration::from_secs(60);
+/// How long a request from the chat view (MCP status, rewind) may take.
+const UI_CALL: Duration = Duration::from_secs(15);
 /// How long an interrupted turn gets to report its end before the process is ended.
 const STOP_WAIT: Duration = Duration::from_secs(5);
 /// How long a Claude process waits for the chat's next message, and how many may wait at once.
@@ -67,6 +69,8 @@ pub(crate) fn args(chat: &Chat, extra_dir: Option<&str>) -> Vec<String> {
         "--permission-prompt-tool=stdio",
         "--setting-sources=user,project,local",
         "--include-partial-messages",
+        // Echoes each user message with its uuid, which revert and `rewind_files` need.
+        "--replay-user-messages",
         "--append-system-prompt",
         CHART_HINT,
     ]
@@ -95,6 +99,13 @@ pub(crate) fn args(chat: &Chat, extra_dir: Option<&str>) -> Vec<String> {
     }
     if let Some(s) = &chat.session {
         a.extend(["--resume".into(), s.clone()]);
+        if let Some(at) = &chat.resume_at {
+            a.extend([
+                "--resume-session-at".into(),
+                at.clone(),
+                "--fork-session".into(),
+            ]);
+        }
     }
     a
 }
@@ -108,6 +119,7 @@ fn context_key(program: &Path, chat: &Chat, home: Option<&str>, extra_dir: Optio
     let mut h = std::hash::DefaultHasher::new();
     let plain = Chat {
         session: None,
+        resume_at: None,
         messages: vec![],
         plan: false,
         runtime_mode: match chat.runtime_mode {
@@ -370,6 +382,26 @@ pub(crate) struct Session {
     healthy: bool,
     /// Background tasks still running, as Claude last listed them.
     tasks: Arc<Mutex<Vec<TaskInfo>>>,
+    /// Control requests sent from outside a reply (`control`), by request id.
+    waiters: Waiters,
+}
+
+type Waiters = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
+
+/// Hands a `control_response` to whoever waits for it; true when someone did.
+fn deliver(waiters: &Waiters, v: &Value) -> bool {
+    if v["type"] != "control_response" {
+        return false;
+    }
+    let id = v["response"]["request_id"].as_str().unwrap_or_default();
+    let waiter = waiters.lock().unwrap().remove(id);
+    match waiter {
+        Some(tx) => {
+            let _ = tx.send(v["response"].clone());
+            true
+        }
+        None => false,
+    }
 }
 
 impl Drop for Session {
@@ -397,6 +429,7 @@ impl Session {
             key,
             healthy: true,
             tasks: Arc::default(),
+            waiters: Arc::default(),
         }
     }
 
@@ -407,7 +440,11 @@ impl Session {
         extra_dir: Option<&str>,
         key: u64,
     ) -> Result<Session> {
-        let mut env = Vec::new();
+        // File checkpoints, so a revert can restore what Claude changed (`rewind_files`).
+        let mut env = vec![(
+            "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING".to_owned(),
+            "true".to_owned(),
+        )];
         if let Some(h) = home {
             env.push((ProviderKind::ClaudeCode.home_env().to_owned(), h.to_owned()));
         }
@@ -455,6 +492,9 @@ impl Session {
             .await?;
         let answer = async {
             while let Some(v) = self.inbound.recv().await {
+                if deliver(&self.waiters, &v) {
+                    continue;
+                }
                 self.note_tasks(&v).await;
                 match v["type"].as_str() {
                     Some("control_response") if v["response"]["request_id"] == id.as_str() => {
@@ -544,22 +584,27 @@ impl Session {
     }
 
     /// Runs one reply, streaming it to `emit` and into `reply`; `limits` collects the plan
-    /// limits Claude reported.
+    /// limits Claude reported. `user`: the chat's last message is the one sent here (it gets
+    /// Claude's uuid). A message from `steer` is queued in Claude; when the current reply ends,
+    /// it is added to the chat with that reply and the next reply streams into `reply`.
     #[allow(clippy::too_many_arguments)] // one turn's inputs; grouping them adds nothing.
     pub(crate) async fn turn(
         &mut self,
         chat: &mut Chat,
         text: &str,
+        user: bool,
         started: Instant,
         cancel: &CancellationToken,
+        steer: &mut SteerRx,
         reply: &mut Message,
         limits: &mut Vec<UsageLimit>,
         emit: &mut impl FnMut(ChatEvent),
     ) -> Result<()> {
-        self.out
-            .send(json!({"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": null}))
-            .await?;
+        self.out.send(user_line(text)).await?;
         let mut st = TurnState::default();
+        if user && !chat.messages.is_empty() {
+            st.users.push_back(chat.messages.len() - 1);
+        }
         let plan_left = Arc::new(AtomicBool::new(false));
         let after_plan = runtime_name(chat.runtime_mode);
         let limit = tokio::time::sleep(TURN_TIMEOUT);
@@ -571,24 +616,60 @@ impl Session {
                         self.healthy = false;
                         break Err(Error::Io(self.exit_reason()));
                     };
-                    if self.note_tasks(&v).await {
+                    if deliver(&self.waiters, &v) || self.note_tasks(&v).await {
                         continue;
                     }
                     match v["type"].as_str() {
                         Some("control_request") => self.ask(&v, &mut st, &plan_left, after_plan, reply, emit),
+                        // The echo of a message Orkivo sent: its uuid is where a revert goes.
+                        Some("user") if v["isReplay"] == true && v["message"]["content"].is_string() => {
+                            if let Some(i) = st.users.pop_front()
+                                && let Some(m) = chat.messages.get_mut(i)
+                            {
+                                m.turn_id = v["uuid"].as_str().map(str::to_owned);
+                            }
+                        }
                         Some("result") => {
                             self.show(&v, started, &mut st, reply, limits, chat, emit).await;
-                            break match st.failed.take() {
-                                Some(why) => {
-                                    // After a failure (e.g. signed out) the next message starts clean.
-                                    self.healthy = false;
-                                    Err(Error::Io(why.chars().take(2000).collect()))
-                                }
-                                None => Ok(()),
+                            if let Some(why) = st.failed.take() {
+                                // After a failure (e.g. signed out) the next message starts clean.
+                                self.healthy = false;
+                                break Err(Error::Io(why.chars().take(2000).collect()));
+                            }
+                            let Some(next) = st.queued.pop_front() else {
+                                break Ok(());
                             };
+                            finish_part(&mut st, reply, emit);
+                            let done = std::mem::replace(reply, Message {
+                                role: "assistant".into(),
+                                ..Default::default()
+                            });
+                            chat.messages.push(Message {
+                                role: "assistant".into(),
+                                ..done
+                            });
+                            chat.messages.push(Message {
+                                role: "user".into(),
+                                text: next.clone(),
+                                ..Default::default()
+                            });
+                            st.users.push_back(chat.messages.len() - 1);
+                            emit(ChatEvent::Steer { text: next });
                         }
-                        _ => self.show(&v, started, &mut st, reply, limits, chat, emit).await,
+                        _ => {
+                            if v["type"] == "assistant" && v["parent_tool_use_id"].is_null() {
+                                st.last_assistant = v["uuid"].as_str().map(str::to_owned);
+                            }
+                            self.show(&v, started, &mut st, reply, limits, chat, emit).await
+                        }
                     }
+                }
+                Some((text, done)) = steer.recv() => {
+                    let sent = self.out.send(user_line(&text)).await;
+                    if sent.is_ok() {
+                        st.queued.push_back(text);
+                    }
+                    let _ = done.send(sent);
                 }
                 () = cancel.cancelled() => {
                     self.stop(&st).await;
@@ -606,14 +687,7 @@ impl Session {
             chat.plan = false;
             self.mode = after_plan;
         }
-        if reply.text.trim().is_empty()
-            && let Some(t) = st.final_text.take()
-        {
-            reply.text = t.chars().take(MAX_REPLY).collect();
-            emit(ChatEvent::Text {
-                text: reply.text.clone(),
-            });
-        }
+        finish_part(&mut st, reply, emit);
         outcome
     }
 
@@ -641,7 +715,11 @@ impl Session {
                 emit(ChatEvent::Waiting { text: None });
             }
             match p {
-                Parsed::Session(s) => chat.session = Some(s),
+                Parsed::Session(s) => {
+                    // A resume at a message forks: this is the new session.
+                    chat.session = Some(s);
+                    chat.resume_at = None;
+                }
                 Parsed::Ready(mcp) if reply.wait.is_none() => {
                     reply.wait = Some(Wait {
                         start_ms: started.elapsed().as_millis() as u64,
@@ -773,6 +851,9 @@ impl Session {
             let this = &mut *self;
             let drain = async {
                 while let Some(v) = this.inbound.recv().await {
+                    if deliver(&this.waiters, &v) {
+                        continue;
+                    }
                     this.note_tasks(&v).await;
                     match v["type"].as_str() {
                         Some("result") => return true,
@@ -795,8 +876,34 @@ impl Session {
     }
 }
 
+/// One message as Claude reads it on stdin.
+fn user_line(text: &str) -> Value {
+    json!({"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": null})
+}
+
+/// Ends one reply of a turn: the result's text when none streamed, and where to revert to.
+fn finish_part(st: &mut TurnState, reply: &mut Message, emit: &mut impl FnMut(ChatEvent)) {
+    if let Some(t) = st.final_text.take()
+        && reply.text.trim().is_empty()
+    {
+        reply.text = t.chars().take(MAX_REPLY).collect();
+        emit(ChatEvent::Text {
+            text: reply.text.clone(),
+        });
+    }
+    if let Some(id) = st.last_assistant.take() {
+        reply.turn_id = Some(id);
+    }
+}
+
 #[derive(Default)]
 struct TurnState {
+    /// Indexes of the chat's user messages still waiting for their uuid, oldest first.
+    users: VecDeque<usize>,
+    /// Messages sent while the reply ran, in Claude's queue.
+    queued: VecDeque<String>,
+    /// The reply's last assistant message: where a revert to this reply resumes.
+    last_assistant: Option<String>,
     /// Open requests in `PENDING`.
     asks: Vec<String>,
     failed: Option<String>,
@@ -838,7 +945,7 @@ static IDLE: LazyLock<Mutex<HashMap<String, Idle>>> = LazyLock::new(Default::def
 
 /// Each chat's latest process, for the task panel: where to send `stop_task`, and its tasks
 /// (empty once the process ended).
-type Live = (wire::Outbox, Arc<Mutex<Vec<TaskInfo>>>);
+type Live = (wire::Outbox, Arc<Mutex<Vec<TaskInfo>>>, Waiters);
 static LIVE: LazyLock<Mutex<HashMap<String, Live>>> = LazyLock::new(Default::default);
 
 /// Replies Claude wrote by itself while its chat waited, saved with the chat's next message.
@@ -853,6 +960,7 @@ async fn wait_idle(
     mut inbound: mpsc::Receiver<Value>,
     out: wire::Outbox,
     tasks: Arc<Mutex<Vec<TaskInfo>>>,
+    waiters: Waiters,
     chat_id: String,
     handback: CancellationToken,
 ) -> Reader {
@@ -866,7 +974,7 @@ async fn wait_idle(
                     healthy = false;
                     break;
                 };
-                if note_tasks(&tasks, &v) {
+                if deliver(&waiters, &v) || note_tasks(&tasks, &v) {
                     continue;
                 }
                 match v["type"].as_str() {
@@ -993,6 +1101,7 @@ fn park(chat: &Chat, mut session: Session) {
         inbound,
         session.out.clone(),
         session.tasks.clone(),
+        session.waiters.clone(),
         chat.id.clone(),
         handback.clone(),
     ));
@@ -1058,14 +1167,102 @@ pub fn tasks(chat_id: &str) -> Vec<TaskInfo> {
     LIVE.lock()
         .unwrap()
         .get(chat_id)
-        .map(|(_, t)| t.lock().unwrap().clone())
+        .map(|(_, t, _)| t.lock().unwrap().clone())
         .unwrap_or_default()
+}
+
+/// Sends a control request to the chat's Claude process, from outside a reply. Its answer comes
+/// through whichever reader has the process (a reply or `wait_idle`).
+async fn control(chat_id: &str, request: Value) -> Result<Value> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some((out, _, waiters)) = LIVE.lock().unwrap().get(chat_id).cloned() else {
+        return Err(Error::NotRunning);
+    };
+    let id = format!("c-{}", N.fetch_add(1, Ordering::Relaxed) + 1);
+    let (tx, rx) = oneshot::channel();
+    waiters.lock().unwrap().insert(id.clone(), tx);
+    let sent = out
+        .send(json!({"type": "control_request", "request_id": id, "request": request}))
+        .await;
+    let answer = match sent {
+        Ok(()) => tokio::time::timeout(UI_CALL, rx)
+            .await
+            .ok()
+            .and_then(|r| r.ok()),
+        Err(_) => None,
+    };
+    waiters.lock().unwrap().remove(&id);
+    let answer = answer.ok_or(Error::NotRunning)?;
+    match answer["subtype"].as_str() {
+        Some("success") => Ok(answer["response"].clone()),
+        _ => Err(Error::Io(
+            answer["error"]
+                .as_str()
+                .unwrap_or("Claude Code refused the request.")
+                .chars()
+                .take(500)
+                .collect(),
+        )),
+    }
+}
+
+/// Names the session in Claude Code's own list too, while its process runs.
+pub async fn rename(chat_id: &str, session: &str, title: &str) -> Result<()> {
+    control(
+        chat_id,
+        json!({"subtype": "rename_session", "title": title, "session_id": session}),
+    )
+    .await
+    .map(drop)
+}
+
+/// The MCP servers of the chat's running Claude process.
+pub async fn mcp_status(chat_id: &str) -> Result<Vec<McpServer>> {
+    let status = control(chat_id, json!({"subtype": "mcp_status"})).await?;
+    Ok(status["mcpServers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            Some(McpServer {
+                name: m["name"].as_str()?.chars().take(100).collect(),
+                status: m["status"]
+                    .as_str()
+                    .unwrap_or("unknown")
+                    .chars()
+                    .take(40)
+                    .collect(),
+            })
+        })
+        .take(100)
+        .collect())
+}
+
+/// Connects one MCP server of the chat's running Claude process again.
+pub async fn mcp_reconnect(chat_id: &str, name: &str) -> Result<()> {
+    control(
+        chat_id,
+        json!({"subtype": "mcp_reconnect", "serverName": name}),
+    )
+    .await
+    .map(drop)
+}
+
+/// Restores the files Claude changed since `user_message` (docs §6.4). Only the running process
+/// has the checkpoints: false when it has ended or cannot rewind.
+pub async fn rewind(chat_id: &str, user_message: &str) -> bool {
+    control(
+        chat_id,
+        json!({"subtype": "rewind_files", "user_message_id": user_message}),
+    )
+    .await
+    .is_ok_and(|r| r["canRewind"] == true)
 }
 
 /// Stops one listed task of the chat's Claude process, or all (`None`). Claude reports the end
 /// in its task list.
 pub async fn stop_tasks(chat_id: &str, task: Option<&str>) -> Result<()> {
-    let Some((out, tasks)) = LIVE.lock().unwrap().get(chat_id).cloned() else {
+    let Some((out, tasks, _)) = LIVE.lock().unwrap().get(chat_id).cloned() else {
         return Ok(());
     };
     let ids: Vec<String> = tasks
@@ -1082,14 +1279,17 @@ pub async fn stop_tasks(chat_id: &str, task: Option<&str>) -> Result<()> {
 }
 
 /// Runs one reply in the chat's Claude process, started (or resumed) when it has none that fits.
+/// `user`: the chat's last message is the user's message this reply answers.
 #[allow(clippy::too_many_arguments)] // one turn's inputs; grouping them adds nothing.
 pub(crate) async fn turn(
     store: &Store,
     chat: &mut Chat,
     home: Option<&str>,
     text: &str,
+    user: bool,
     extra_dir: Option<&str>,
     cancel: &CancellationToken,
+    steer: &mut SteerRx,
     reply: &mut Message,
     emit: &mut impl FnMut(ChatEvent),
 ) -> Result<()> {
@@ -1103,7 +1303,7 @@ pub(crate) async fn turn(
     let session = take_idle(chat, key).await;
     // Replies Claude wrote by itself while the chat waited come before the new message.
     let left = LEFT.lock().unwrap().remove(&chat.id).unwrap_or_default();
-    let at = chat.messages.len().saturating_sub(1);
+    let at = chat.messages.len().saturating_sub(usize::from(user));
     for (n, text) in left.into_iter().enumerate() {
         let message = Message {
             role: "assistant".into(),
@@ -1118,7 +1318,11 @@ pub(crate) async fn turn(
     };
     LIVE.lock().unwrap().insert(
         chat.id.clone(),
-        (session.out.clone(), session.tasks.clone()),
+        (
+            session.out.clone(),
+            session.tasks.clone(),
+            session.waiters.clone(),
+        ),
     );
     if let Err(e) = session.set_mode(mode_name(chat)).await {
         session.close().await;
@@ -1126,7 +1330,17 @@ pub(crate) async fn turn(
     }
     let mut limits = Vec::new();
     let outcome = session
-        .turn(chat, text, started, cancel, reply, &mut limits, emit)
+        .turn(
+            chat,
+            text,
+            user,
+            started,
+            cancel,
+            steer,
+            reply,
+            &mut limits,
+            emit,
+        )
         .await;
     // Default logins have no usage snapshot; a failed write must not fail the reply.
     if let Some(account) = chat.account_id.as_deref() {
@@ -1155,6 +1369,7 @@ mod tests {
             folder: "/data/chat".into(),
             title: "t".into(),
             session: None,
+            resume_at: None,
             mcp_off: false,
             runtime_mode: RuntimeMode::default(),
             effort: String::new(),
@@ -1183,12 +1398,16 @@ mod tests {
         s.set_mode(mode_name(chat)).await.unwrap();
         let mut reply = Message::default();
         let mut events = Vec::new();
+        // Kept open: a closed channel would only disable steering, but this matches the app.
+        let (_steer_tx, mut steer) = mpsc::channel(1);
         let r = s
             .turn(
                 chat,
                 text,
+                false,
                 Instant::now(),
                 cancel,
+                &mut steer,
                 &mut reply,
                 &mut vec![],
                 &mut |ev| {
@@ -1353,9 +1572,10 @@ mod tests {
         .await;
         r.unwrap();
         assert_eq!(labels(&reply), ["Ran npm run dev"]);
-        LIVE.lock()
-            .unwrap()
-            .insert(c.id.clone(), (s.out.clone(), s.tasks.clone()));
+        LIVE.lock().unwrap().insert(
+            c.id.clone(),
+            (s.out.clone(), s.tasks.clone(), s.waiters.clone()),
+        );
         let ids = |list: Vec<TaskInfo>| list.into_iter().map(|t| t.id).collect::<Vec<_>>();
         assert_eq!(ids(tasks(&c.id)), ["b1", "b2"]);
         // Only a listed task can be stopped.
@@ -1371,6 +1591,7 @@ mod tests {
             inbound,
             s.out.clone(),
             s.tasks.clone(),
+            s.waiters.clone(),
             c.id.clone(),
             handback.clone(),
         ));
@@ -1392,6 +1613,169 @@ mod tests {
         );
         drop(s);
         LIVE.lock().unwrap().remove(&c.id);
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_while_replying_is_queued_and_compact_runs_as_a_turn() {
+        let (mut s, server) = session(include_str!(
+            "../../tests/fixtures/engine/claude/steer_compact.ndjson"
+        ))
+        .await;
+        let mut c = chat();
+        c.messages.push(Message {
+            role: "user".into(),
+            text: "Count from 1 to 40".into(),
+            ..Default::default()
+        });
+        let (steer_tx, mut steer) = mpsc::channel(1);
+        let mut answer = None;
+        let mut reply = Message {
+            role: "assistant".into(),
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+        let none = CancellationToken::new();
+        s.turn(
+            &mut c,
+            "Count from 1 to 40",
+            true,
+            Instant::now(),
+            &none,
+            &mut steer,
+            &mut reply,
+            &mut vec![],
+            &mut |ev| {
+                if matches!(ev, ChatEvent::Text { .. }) && answer.is_none() {
+                    let (done, rx) = oneshot::channel();
+                    steer_tx
+                        .try_send(("Stop counting and reply with just: STEERED".into(), done))
+                        .unwrap();
+                    answer = Some(rx);
+                }
+                events.push(ev);
+            },
+        )
+        .await
+        .unwrap();
+        answer.unwrap().await.unwrap().unwrap();
+        // The queued message shows when Claude takes it: after the first reply ends.
+        assert!(events.contains(&ChatEvent::Steer {
+            text: "Stop counting and reply with just: STEERED".into()
+        }));
+        let got: Vec<(&str, &str, Option<&str>)> = c
+            .messages
+            .iter()
+            .map(|m| (m.role.as_str(), m.text.as_str(), m.turn_id.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("user", "Count from 1 to 40", Some("u1")),
+                ("assistant", "1\n2\n", Some("a1")),
+                (
+                    "user",
+                    "Stop counting and reply with just: STEERED",
+                    Some("u2")
+                ),
+            ]
+        );
+        assert_eq!(
+            (reply.text.as_str(), reply.turn_id.as_deref()),
+            ("STEERED", Some("a2"))
+        );
+
+        let mut compacted = Message::default();
+        s.turn(
+            &mut c,
+            "/compact",
+            false,
+            Instant::now(),
+            &none,
+            &mut steer,
+            &mut compacted,
+            &mut vec![],
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            c.messages.len(),
+            3,
+            "the compaction's echo names no message"
+        );
+        server.finish().await;
+    }
+
+    /// Requests from the chat view reach the process while it waits, through its reader.
+    #[tokio::test]
+    async fn rename_mcp_status_reconnect_and_rewind_reach_a_waiting_process() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client_read, mut server_write) = tokio::io::duplex(1 << 16);
+        let (server_read, client_write) = tokio::io::duplex(1 << 16);
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(server_read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                let sub = v["request"]["subtype"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                log.lock().unwrap().push(sub.clone());
+                let response = match sub.as_str() {
+                    "initialize" => json!({"claude_code_version": "2.1.332"}),
+                    "mcp_status" => {
+                        json!({"mcpServers": [{"name": "docs", "status": "connected"}, {"name": "db", "status": "failed"}]})
+                    }
+                    "rewind_files" => json!({"canRewind": true, "skippedLinks": 0}),
+                    _ => json!({}),
+                };
+                let mut out = success(&v["request_id"], response).to_string();
+                out.push('\n');
+                server_write.write_all(out.as_bytes()).await.unwrap();
+            }
+        });
+        let (out, inbound) =
+            wire::connect(client_read, client_write, CancellationToken::new(), None);
+        let mut s = Session::connect(out, inbound, None, "default", 0);
+        s.initialize().await.unwrap();
+        let c = chat();
+        LIVE.lock().unwrap().insert(
+            c.id.clone(),
+            (s.out.clone(), s.tasks.clone(), s.waiters.clone()),
+        );
+        park(&c, s);
+
+        rename(&c.id, "s1", "Budget review").await.unwrap();
+        assert_eq!(
+            mcp_status(&c.id).await.unwrap(),
+            [
+                McpServer {
+                    name: "docs".into(),
+                    status: "connected".into()
+                },
+                McpServer {
+                    name: "db".into(),
+                    status: "failed".into()
+                },
+            ]
+        );
+        mcp_reconnect(&c.id, "db").await.unwrap();
+        assert!(rewind(&c.id, "u2").await);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "initialize",
+                "rename_session",
+                "mcp_status",
+                "mcp_reconnect",
+                "rewind_files"
+            ]
+        );
+        close_idle(Some(&c.id));
+        LIVE.lock().unwrap().remove(&c.id);
+        assert!(!rewind(&c.id, "u2").await, "no process, no checkpoints");
     }
 
     #[tokio::test]
@@ -1445,6 +1829,17 @@ mod tests {
         );
         assert!(a.windows(2).any(|w| w == ["--add-dir", "/data/att"]));
         assert!(a.ends_with(&["--resume".into(), "s1".into()]));
+        assert!(a.iter().any(|x| x == "--replay-user-messages"));
+        // After a revert or in a fork, the next process resumes up to a message and forks.
+        let mut at = c.clone();
+        at.resume_at = Some("a1".into());
+        assert!(args(&at, None).ends_with(&[
+            "--resume".into(),
+            "s1".into(),
+            "--resume-session-at".into(),
+            "a1".into(),
+            "--fork-session".into()
+        ]));
         assert!(
             !a.iter()
                 .any(|x| x == "--allow-dangerously-skip-permissions")
@@ -1693,9 +2088,10 @@ done
         };
         let (r, _, _) = turn(&mut s, &mut c, &background(302), &none, |_| {}).await;
         r.unwrap();
-        LIVE.lock()
-            .unwrap()
-            .insert(c.id.clone(), (s.out.clone(), s.tasks.clone()));
+        LIVE.lock().unwrap().insert(
+            c.id.clone(),
+            (s.out.clone(), s.tasks.clone(), s.waiters.clone()),
+        );
         assert_eq!(tasks(&c.id).len(), 1, "the task is listed");
         assert!(alive("^sleep 302$"));
         park(&c, s);
@@ -1712,6 +2108,122 @@ done
         close_idle(Some(&c.id));
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(!alive("^sleep 303$"), "closing the chat ended its task");
+    }
+
+    /// G4 with the real Claude Code CLI (uses quota): a queued message, `rewind_files` restoring
+    /// a file, a fork resumed at a reply, and `/compact`. Run by hand:
+    /// `ORKIVO_NATIVE_CLAUDE=$(which claude) cargo test -p orkivo-core native_claude_thread_ops -- --ignored`
+    #[tokio::test]
+    #[ignore = "runs the real Claude Code CLI and uses quota"]
+    async fn native_claude_thread_ops() {
+        let program =
+            PathBuf::from(std::env::var("ORKIVO_NATIVE_CLAUDE").expect("ORKIVO_NATIVE_CLAUDE"));
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = chat();
+        c.model = "haiku".into();
+        c.runtime_mode = RuntimeMode::FullAccess;
+        c.folder = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let file = dir.path().join("a.txt");
+        let mut s = Session::start(program.clone(), None, &c, None, 0)
+            .await
+            .unwrap();
+        let none = CancellationToken::new();
+        let (steer_tx, mut steer) = mpsc::channel(1);
+        let mut ask =
+            async |s: &mut Session, c: &mut Chat, text: &str, steer_with: Option<&str>| {
+                c.messages.push(Message {
+                    role: "user".into(),
+                    text: text.into(),
+                    ..Default::default()
+                });
+                let mut reply = Message {
+                    role: "assistant".into(),
+                    ..Default::default()
+                };
+                let mut sent = None;
+                s.turn(
+                    c,
+                    text,
+                    true,
+                    Instant::now(),
+                    &none,
+                    &mut steer,
+                    &mut reply,
+                    &mut vec![],
+                    &mut |ev| {
+                        if let (Some(t), ChatEvent::Text { .. }, None) = (steer_with, &ev, &sent) {
+                            let (done, rx) = oneshot::channel();
+                            steer_tx.try_send((t.to_owned(), done)).unwrap();
+                            sent = Some(rx);
+                        }
+                    },
+                )
+                .await
+                .unwrap();
+                c.messages.push(reply);
+            };
+        ask(&mut s, &mut c, "Use the Write tool to create a.txt containing exactly: one. Then reply with just: done1", None).await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one");
+        ask(
+            &mut s,
+            &mut c,
+            "Use the Write tool to overwrite a.txt with exactly: two. Then count from 1 to 40, one number per line.",
+            Some("Stop counting and reply with just: STEERED"),
+        )
+        .await;
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "two");
+        assert!(
+            c.messages
+                .iter()
+                .any(|m| m.role == "user" && m.text.contains("STEERED")),
+            "the queued message is in the chat"
+        );
+        assert!(c.messages.last().unwrap().text.contains("STEERED"));
+        let reply1 = c.messages[1].turn_id.clone().expect("reply id");
+        let user2 = c.messages[2].turn_id.clone().expect("user message id");
+
+        // Go back to the first reply: the file comes back, and a fork resumes there.
+        LIVE.lock().unwrap().insert(
+            c.id.clone(),
+            (s.out.clone(), s.tasks.clone(), s.waiters.clone()),
+        );
+        park(&c, s);
+        assert!(rewind(&c.id, &user2).await, "rewind_files");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one");
+        close_idle(Some(&c.id));
+        c.resume_at = Some(reply1);
+        c.messages.truncate(2);
+        let mut s = Session::start(program, None, &c, None, 1).await.unwrap();
+        let first_session = c.session.clone();
+        ask(&mut s, &mut c, "Without using tools: what was the last word you replied with before this message? Reply with that word only.", None).await;
+        assert!(
+            c.messages.last().unwrap().text.contains("done1"),
+            "{}",
+            c.messages.last().unwrap().text
+        );
+        assert_ne!(c.session, first_session, "the resume forked");
+        assert_eq!(c.resume_at, None);
+
+        let mut compacted = Message::default();
+        s.turn(
+            &mut c,
+            "/compact",
+            false,
+            Instant::now(),
+            &none,
+            &mut steer,
+            &mut compacted,
+            &mut vec![],
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        s.close().await;
     }
 
     /// The real Claude Code CLI (uses the login's quota): allow, deny, a question, Plan and its

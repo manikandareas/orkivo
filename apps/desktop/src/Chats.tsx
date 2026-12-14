@@ -1,17 +1,17 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { documentDir } from "@tauri-apps/api/path";
-import { ArrowUp, BookOpen, Check, FileText, FolderOpen, Globe, ListChecks, LoaderCircle, Paperclip, PencilLine, Plug, Plus, Search, Square, SquareTerminal, Trash2, X } from "lucide-react";
+import { ArrowUp, BookOpen, Check, FileText, FolderOpen, GitFork, Globe, ListChecks, LoaderCircle, Paperclip, Pencil, PencilLine, Plug, Plus, RefreshCw, Search, Shrink, Square, SquareTerminal, Trash2, Undo2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog, Dialog, DialogContent, type ConfirmRequest } from "@/components/ui/dialog";
 import { ConfirmAgain, ModelPicker } from "@/ModelSelect";
 import { FilePreview, Markdown } from "@/Markdown";
-import { api, type AgentQuestion, type ChatTask, errorMessage, PROVIDERS, type Account, type ChatMsg, type ChatStep, type ChatWait, type CliChat, type CliChatSummary, needsReconfirm, type ProviderKind, type RuntimeMode } from "@/ipc";
+import { api, type AgentQuestion, type ChatTask, type CliChatEvent, errorMessage, type McpServerStatus, PROVIDERS, type Account, type ChatMsg, type ChatStep, type ChatWait, type CliChat, type CliChatSummary, needsReconfirm, type ProviderKind, type RuntimeMode } from "@/ipc";
 
 const OPEN_KEY = "orkivo.chats.open";
 const MCP_OFF_KEY = "orkivo.chats.mcpOff";
 const NEW = "new";
-const STEP_ICONS = { read: FileText, edit: PencilLine, search: Search, web: Globe, command: SquareTerminal, tool: Plug } as const;
+const STEP_ICONS = { read: FileText, edit: PencilLine, search: Search, web: Globe, command: SquareTerminal, tool: Plug, compact: Shrink } as const;
 const pill = "h-8 max-w-56 truncate rounded-full border bg-background px-3 text-xs text-muted-foreground hover:text-foreground";
 
 type Target = { provider: ProviderKind; accountId: string | null };
@@ -98,7 +98,11 @@ export function Chats({ visible, startIn, focus, onActivity, onFinished, onAskin
           ))}
         </div>
         {selected !== NEW && (
-          <Button variant="ghost" size="icon" className="ml-auto shrink-0" aria-label={`Close ${titles[selected] ?? "chat"} tab`}
+          <RenameChat key={selected} id={selected} title={titles[selected] ?? "Chat"}
+            onRenamed={(title) => { setTitles((t) => ({ ...t, [selected]: title })); void reloadRecent(); }} />
+        )}
+        {selected !== NEW && (
+          <Button variant="ghost" size="icon" className="shrink-0" aria-label={`Close ${titles[selected] ?? "chat"} tab`}
             title="Close tab (the chat is kept)" onClick={() => close(selected)}><X aria-hidden /></Button>
         )}
       </div>
@@ -114,6 +118,7 @@ export function Chats({ visible, startIn, focus, onActivity, onFinished, onAskin
             takeFirst={() => { const f = firstMessage.current.get(id); firstMessage.current.delete(id); return f; }}
             onTitle={(title) => setTitles((t) => t[id] === title ? t : { ...t, [id]: title })}
             onSaved={() => void reloadRecent()}
+            onFork={(forked) => { setTitles((t) => ({ ...t, [forked.id]: forked.title })); show(forked.id); void reloadRecent(); }}
             onWorking={(busy) => setWorking((w) => busy ? (w.includes(id) ? w : [...w, id]) : w.filter((x) => x !== id))}
             onDone={(title, failed, seen) => { if (!seen) onFinished?.(id, title, failed); }}
             onAsk={(seen) => { if (!seen) onAsking?.(id, titles[id] ?? "Chat"); }}
@@ -307,8 +312,10 @@ function ModeSelect({ mode, disabled, onChange }: { mode: RuntimeMode; disabled?
 }
 
 /** Message box with attachments (📎 or drag and drop); `onSend` resolves true when sent. */
-function Composer({ visible, busy, onSend, onStop, footer, model, placeholder, autoFocus, blocked }: {
+function Composer({ visible, busy, onSend, onSteer, onStop, footer, model, placeholder, autoFocus, blocked }: {
   visible: boolean;
+  /** While busy: sends the text to the running reply (no attachments). */
+  onSteer?: (text: string) => Promise<boolean>;
   /** Why sending is not possible yet (Send is disabled and shows it). */
   blocked?: string;
   /** Model picker, shown beside the send button. */
@@ -339,7 +346,14 @@ function Composer({ visible, busy, onSend, onStop, footer, model, placeholder, a
     return () => { gone = true; unlisten?.(); };
   }, [visible]);
 
+  const steering = busy && !!onSteer;
   const send = async () => {
+    if (steering && draft.trim() && files.length === 0) {
+      const text = draft.trim();
+      setDraft("");
+      if (!(await onSteer(text))) setDraft(text);
+      return;
+    }
     if (busy || (!draft.trim() && files.length === 0)) return;
     const [text, attached] = [draft.trim(), files];
     setDraft("");
@@ -376,6 +390,9 @@ function Composer({ visible, busy, onSend, onStop, footer, model, placeholder, a
         {footer}
         <span className="flex-1" />
         {model}
+        {steering && <Button type="submit" size="icon" variant="outline" className="rounded-full" aria-label="Send to the running reply"
+          title={files.length > 0 ? "Attach files after the reply ends" : "Send now: the AI reads it while it works (Enter)"}
+          disabled={!draft.trim() || files.length > 0}><ArrowUp aria-hidden /></Button>}
         {busy && onStop
           ? <Button type="button" size="icon" variant="destructive" className="rounded-full" aria-label="Stop" title="Stop the reply" onClick={onStop}><Square aria-hidden /></Button>
           : <Button type="submit" size="icon" className="rounded-full" aria-label="Send" title={blocked ?? "Send (Enter)"} disabled={busy || !!blocked || (!draft.trim() && files.length === 0)}><ArrowUp aria-hidden /></Button>}
@@ -384,7 +401,7 @@ function Composer({ visible, busy, onSend, onStop, footer, model, placeholder, a
   );
 }
 
-function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, onSaved, onMissing, onWorking, onDone, onAsk }: {
+function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, onSaved, onFork, onMissing, onWorking, onDone, onAsk }: {
   id: string;
   visible: boolean;
   /** Changes when a notification asks to show this chat; it then scrolls to the end. */
@@ -394,6 +411,8 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
   takeFirst: () => { text: string; files: string[] } | undefined;
   onTitle: (title: string) => void;
   onSaved: () => void;
+  /** A fork of this chat was made; open it. */
+  onFork?: (chat: CliChat) => void;
   onMissing: () => void;
   onWorking?: (busy: boolean) => void;
   /** `seen`: the chat was on screen when the reply ended. */
@@ -405,39 +424,50 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
   const [pending, setPending] = useState<Pending | null>(null);
   const [error, setError] = useState("");
   const [reconfirm, setReconfirm] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
   const end = useRef<HTMLDivElement>(null);
+  // The streaming reply, also read outside state updates (a steer moves it into the chat).
+  const live = useRef<Pending | null>(null);
+  const update = useCallback((next: Pending | null) => { live.current = next; setPending(next); }, []);
   // Tools the user allowed for the rest of this chat while Orkivo is open.
   const allowed = useRef(new Set<string>());
   // Parent callbacks change every render; the load runs once per chat.
   const parent = useRef({ onTitle, onMissing, onSaved, takeFirst, onWorking, onDone, onAsk, visible });
   useEffect(() => { parent.current = { onTitle, onMissing, onSaved, takeFirst, onWorking, onDone, onAsk, visible }; });
 
-  const send = useCallback(async (base: CliChat, text: string, files: string[]) => {
+  const onEvent = useCallback((ev: CliChatEvent) => {
+    const p = live.current;
+    if (!p) return;
+    if (ev.kind === "steer") {
+      // The reply so far and the message become part of the chat; the next reply streams on.
+      const done: ChatMsg = { role: "assistant", text: p.text, steps: p.steps, error: null };
+      setChat((c) => c && { ...c, messages: [...c.messages, done, { role: "user", text: ev.text, steps: [], error: null }] });
+      update({ role: "assistant", text: "", steps: [], error: null, asks: [] });
+      return;
+    }
+    if (ev.kind === "text") return update({ ...p, text: p.text + ev.text });
+    if (ev.kind === "step") return update({ ...p, steps: [...p.steps, ev.step] });
+    if (ev.kind === "waiting") return update({ ...p, waiting: ev.text });
+    if (!allowed.current.has(ev.tool) || ev.questions) parent.current.onAsk?.(parent.current.visible && document.hasFocus());
+    // "Allow in this session" answers later requests for the same tool by itself (never questions).
+    if (allowed.current.has(ev.tool) && !ev.questions) {
+      void api.chatPermission(ev.id, true).catch(() => {});
+      return update({ ...p, asks: [...p.asks, { id: ev.id, tool: ev.tool, step: ev.step, detail: ev.detail, answer: "session" }] });
+    }
+    update({ ...p, asks: [...p.asks, { id: ev.id, tool: ev.tool, step: ev.step, detail: ev.detail, questions: ev.questions }] });
+  }, [update]);
+
+  /** Streams one run (a reply or a compaction) into `pending`, then shows the saved chat. */
+  const run = useCallback(async (title: string, call: () => Promise<CliChat>) => {
     setError("");
+    setNotice("");
     setReconfirm(false);
-    setChat({ ...base, messages: [...base.messages, { role: "user", text, steps: [], error: null, attachments: files.map(baseName) }] });
-    setPending({ role: "assistant", text: "", steps: [], error: null, asks: [] });
+    update({ role: "assistant", text: "", steps: [], error: null, asks: [] });
     parent.current.onWorking?.(true);
-    let title = base.title;
     let failed = false;
     try {
-      const saved = await api.chatSend(id, text, files, (ev) => {
-        if (ev.kind === "permission" && (!allowed.current.has(ev.tool) || ev.questions)) {
-          parent.current.onAsk?.(parent.current.visible && document.hasFocus());
-        }
-        setPending((p) => {
-        if (!p) return p;
-        if (ev.kind === "text") return { ...p, text: p.text + ev.text };
-        if (ev.kind === "step") return { ...p, steps: [...p.steps, ev.step] };
-        if (ev.kind === "waiting") return { ...p, waiting: ev.text };
-        // "Allow in this session" answers later requests for the same tool by itself (never questions).
-        if (allowed.current.has(ev.tool) && !ev.questions) {
-          void api.chatPermission(ev.id, true).catch(() => {});
-          return { ...p, asks: [...p.asks, { id: ev.id, tool: ev.tool, step: ev.step, detail: ev.detail, answer: "session" }] };
-        }
-        return { ...p, asks: [...p.asks, { id: ev.id, tool: ev.tool, step: ev.step, detail: ev.detail, questions: ev.questions }] };
-        });
-      });
+      const saved = await call();
       setChat(saved);
       title = saved.title;
       failed = !!saved.messages.at(-1)?.error;
@@ -449,12 +479,41 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
       setReconfirm(needsReconfirm(failure));
       void api.chatGet(id).then(setChat, () => {});
     } finally {
-      setPending(null);
+      update(null);
       parent.current.onWorking?.(false);
       parent.current.onDone?.(title, failed, parent.current.visible && document.hasFocus());
     }
     return true;
-  }, [id]);
+  }, [id, update]);
+
+  const send = useCallback(async (base: CliChat, text: string, files: string[]) => {
+    setChat({ ...base, messages: [...base.messages, { role: "user", text, steps: [], error: null, attachments: files.map(baseName) }] });
+    return run(base.title, () => api.chatSend(id, text, files, onEvent));
+  }, [id, run, onEvent]);
+
+  const steer = async (text: string) => {
+    try {
+      await api.chatSteer(id, text);
+      return true;
+    } catch (failure) {
+      setError(errorMessage(failure));
+      return false;
+    }
+  };
+
+  const revert = (index: number) => setConfirm({
+    title: "Go back to this reply?",
+    description: chat?.provider === "claudeCode"
+      ? "Later messages are removed and the AI forgets them. Files Claude changed since then are restored too, if this chat's Claude is still running."
+      : "Later messages are removed and the AI forgets them. Files stay as they are.",
+    action: "Go back",
+    run: () => void api.chatRevert(id, index).then((r) => {
+      setChat(r.chat);
+      setNotice(r.filesRestored === false ? "The conversation went back, but the files could not be restored: this chat's Claude had stopped." : "");
+      parent.current.onSaved();
+    }, (e) => setError(errorMessage(e))),
+  });
+  const fork = (index: number) => void api.chatFork(id, index).then((forked) => onFork?.(forked), (e) => setError(errorMessage(e)));
 
   useEffect(() => {
     void api.chatGet(id).then((c) => {
@@ -475,7 +534,8 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
 
   const answer = (ask: Ask, choice: NonNullable<Ask["answer"]>, answers?: Record<string, string>) => {
     if (choice === "session") allowed.current.add(ask.tool);
-    setPending((p) => p && { ...p, asks: p.asks.map((a) => a.id === ask.id ? { ...a, answer: choice, answers } : a) });
+    const p = live.current;
+    if (p) update({ ...p, asks: p.asks.map((a) => a.id === ask.id ? { ...a, answer: choice, answers } : a) });
     void api.chatPermission(ask.id, choice !== "deny", answers).catch(() => {});
   };
 
@@ -484,22 +544,39 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
   if (!visible) return null;
   if (!chat) return <p className="p-4 text-sm text-muted-foreground">Loading…</p>;
   const messages = chat.messages;
+  // Claude cannot resume before a compaction; Codex cannot split a turn a message joined.
+  const lastCompact = messages.reduce((last, m, i) => m.steps.some((st) => st.kind === "compact") ? i : last, -1);
+  const canGoBack = (i: number) => {
+    const m = messages[i];
+    if (m.role !== "assistant" || !m.turnId || pending) return false;
+    if (chat.provider === "claudeCode") return i >= lastCompact;
+    const next = messages.slice(i + 1).find((x) => x.role === "assistant");
+    return !next || next.turnId !== m.turnId;
+  };
   return (
     <section aria-label={`Chat: ${chat.title}`} className="flex h-full min-h-0 flex-col">
       <div role="log" aria-label="Messages" className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         <FilePreview.Provider value={previewFile}>
         <div className="flex flex-col gap-6 px-4 py-6">
           {messages.length === 0 && !pending && <p className="py-16 text-center text-muted-foreground">Ask anything. Press Enter to send, Shift+Enter for a new line.</p>}
-          {messages.map((m, i) => <Bubble key={i} message={m} />)}
+          {messages.map((m, i) => <Bubble key={i} message={m} actions={canGoBack(i) && (
+            <div className="flex gap-1 opacity-60 hover:opacity-100 focus-within:opacity-100">
+              <Button type="button" variant="ghost" size="sm" title="Start a new chat that continues from this reply" onClick={() => fork(i)}><GitFork aria-hidden /> Fork</Button>
+              {i < messages.length - 1 && <Button type="button" variant="ghost" size="sm" title="Remove the later messages; the AI forgets them" onClick={() => revert(i)}><Undo2 aria-hidden /> Go back here</Button>}
+            </div>
+          )} />)}
           {pending && <Bubble message={pending} waiting={pending.waiting} streaming asks={pending.asks} onAnswer={answer} />}
           <div ref={end} />
         </div>
         </FilePreview.Provider>
       </div>
       {error && <p role="alert" className="shrink-0 py-1 text-center text-sm text-destructive">{error}</p>}
+      {notice && <p role="status" className="shrink-0 py-1 text-center text-sm text-muted-foreground">{notice}</p>}
+      <ConfirmDialog request={confirm} onCancel={() => setConfirm(null)} />
       {reconfirm && <p className="shrink-0 text-center"><ConfirmAgain provider={chat.provider} onDone={() => { setError(""); setReconfirm(false); }} /></p>}
       <div className="w-full shrink-0 px-4 pt-2">
-        <Composer visible={visible} busy={!!pending} onStop={() => void api.chatStop(id)} placeholder="Reply…"
+        <Composer visible={visible} busy={!!pending} onStop={() => void api.chatStop(id)} placeholder={pending ? "Add to the running reply…" : "Reply…"}
+          onSteer={steer}
           onSend={(text, files) => send(chat, text, files)}
           model={<ModelPicker target={chat} model={chat.model} accountsDisabled={!!pending}
             // A removed account still names this chat's login.
@@ -512,6 +589,10 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
             <PlanToggle plan={!!chat.plan} disabled={!!pending}
               onChange={(plan) => void api.chatSetPlan(id, plan).then(setChat, (e) => setError(errorMessage(e)))} />
             <TasksButton chatId={id} visible={visible} busy={!!pending} />
+            <Button type="button" variant="ghost" size="icon" className="rounded-full" aria-label="Compact" disabled={!!pending || !chat.session}
+              title="Compact: summarize the conversation so far, so long chats stay fast and within the model's limits"
+              onClick={() => void run(chat.title, () => api.chatCompact(id, onEvent))}><Shrink aria-hidden /></Button>
+            <McpStatus chatId={id} />
             <ModeSelect mode={chat.runtimeMode ?? "approval-required"} disabled={!!pending}
               onChange={(mode, confirmed) => void api.chatSetMode(id, mode, confirmed).then(setChat, (e) => setError(errorMessage(e)))} />
             {chat.provider === "claudeCode" && <McpToggle off={!!chat.mcpOff} disabled={!!pending}
@@ -522,8 +603,10 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
   );
 }
 
-function Bubble({ message, waiting, streaming = false, asks = [], onAnswer }: {
+function Bubble({ message, waiting, streaming = false, asks = [], onAnswer, actions }: {
   message: ChatMsg;
+  /** Shown under a saved reply (fork, go back). */
+  actions?: ReactNode;
   waiting?: string | null;
   streaming?: boolean;
   asks?: Ask[];
@@ -565,7 +648,69 @@ function Bubble({ message, waiting, streaming = false, asks = [], onAnswer }: {
         {message.usage.input.toLocaleString()} tokens in{message.usage.cachedInput > 0 && ` (${message.usage.cachedInput.toLocaleString()} cached)`} · {message.usage.output.toLocaleString()} out
       </p>}
       {message.error && <p role="alert" className="text-sm text-destructive">{message.error}</p>}
+      {actions}
     </article>
+  );
+}
+
+/** Renames the chat (its tab, the recent list, and the provider's own list while it runs). */
+function RenameChat({ id, title, onRenamed }: { id: string; title: string; onRenamed: (title: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [draft, setDraft] = useState(title);
+  const [status, setStatus] = useState("");
+  const save = () => void api.chatRename(id, draft).then((c) => { onRenamed(c.title); setOpen(false); }, (e) => setStatus(errorMessage(e)));
+  return (
+    <>
+      <Button variant="ghost" size="icon" className="ml-auto shrink-0" aria-label="Rename chat" title="Rename chat"
+        onClick={() => { setDraft(title); setStatus(""); setOpen(true); }}><Pencil aria-hidden /></Button>
+      <Dialog.Root open={open} onOpenChange={setOpen}>
+        <DialogContent title="Rename chat" description="The new name shows in the tab and the recent chats.">
+          <form className="flex flex-col gap-2" onSubmit={(e) => { e.preventDefault(); save(); }}>
+            <input aria-label="Chat name" value={draft} maxLength={200} autoFocus onChange={(e) => setDraft(e.target.value)}
+              className="w-full rounded-lg border bg-background px-2 py-1.5 text-sm outline-none focus:border-ring" />
+            {status && <p role="alert" className="text-xs text-destructive">{status}</p>}
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="ghost" size="sm" onClick={() => setOpen(false)}>Cancel</Button>
+              <Button type="submit" size="sm" disabled={!draft.trim() || draft.trim() === title}>Rename</Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog.Root>
+    </>
+  );
+}
+
+/** The MCP servers of the chat's running CLI, each with Reconnect (Codex reloads all of them). */
+function McpStatus({ chatId }: { chatId: string }) {
+  const [open, setOpen] = useState(false);
+  const [servers, setServers] = useState<McpServerStatus[] | null | undefined>(undefined);
+  const [status, setStatus] = useState("");
+  const load = () => void api.chatMcpStatus(chatId).then(setServers, (e) => { setServers(null); setStatus(errorMessage(e)); });
+  const reconnect = (name: string) => void api.chatMcpReconnect(chatId, name).then(() => { setStatus(`Reconnecting ${name}…`); load(); }, (e) => setStatus(errorMessage(e)));
+  return (
+    <>
+      <Button type="button" variant="ghost" size="icon" className="rounded-full" aria-label="MCP status" title="MCP servers: their state, and reconnect"
+        onClick={() => { setOpen(true); setStatus(""); setServers(undefined); load(); }}><Plug aria-hidden /></Button>
+      <Dialog.Root open={open} onOpenChange={setOpen}>
+        <DialogContent title="MCP servers" description="The tools servers this chat's AI uses, as its CLI reports them.">
+          {servers === undefined && <p className="text-sm text-muted-foreground">Loading…</p>}
+          {servers === null && !status && <p className="text-sm text-muted-foreground">Shown while this chat's AI is running. Send a message first.</p>}
+          {servers?.length === 0 && <p className="text-sm text-muted-foreground">No MCP servers.</p>}
+          {!!servers?.length && (
+            <ul aria-label="MCP servers" className="flex flex-col gap-1">
+              {servers.map((m) => (
+                <li key={m.name} className="flex items-center gap-2 text-sm">
+                  <span className="min-w-0 flex-1 truncate">{m.name}</span>
+                  <span className="text-xs text-muted-foreground">{m.status}</span>
+                  <Button type="button" size="sm" variant="outline" aria-label={`Reconnect ${m.name}`} onClick={() => reconnect(m.name)}><RefreshCw aria-hidden /></Button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {status && <p role="status" className="text-xs text-muted-foreground">{status}</p>}
+        </DialogContent>
+      </Dialog.Root>
+    </>
   );
 }
 
