@@ -348,6 +348,30 @@ pub(crate) fn write_script(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+#[cfg(test)]
+mod search_path_tests {
+    use super::*;
+
+    #[test]
+    fn search_path_keeps_path_and_adds_installer_folders() {
+        let dirs: Vec<PathBuf> = std::env::split_paths(&search_path().unwrap()).collect();
+        for d in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+            assert!(dirs.contains(&d), "{}", d.display());
+        }
+        assert!(dirs.contains(&std::env::home_dir().unwrap().join(".local").join("bin")));
+        #[cfg(unix)]
+        assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
+        #[cfg(windows)]
+        for end in [
+            r"Programs\OpenAI\Codex\bin",
+            r"Microsoft\WinGet\Links",
+            r"Roaming\npm",
+        ] {
+            assert!(dirs.iter().any(|d| d.ends_with(end)), "{end}");
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     #[cfg(unix)]
@@ -502,25 +526,6 @@ mod tests {
         std::os::unix::fs::symlink(tmp.path().join("other"), &link).unwrap();
         let swapped = verify_executable(&link).unwrap();
         assert_ne!(swapped.path, t.path);
-    }
-
-    #[test]
-    fn search_path_keeps_path_and_adds_installer_folders() {
-        let dirs: Vec<PathBuf> = std::env::split_paths(&search_path().unwrap()).collect();
-        for d in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
-            assert!(dirs.contains(&d), "{}", d.display());
-        }
-        assert!(dirs.contains(&std::env::home_dir().unwrap().join(".local").join("bin")));
-        #[cfg(unix)]
-        assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
-        #[cfg(windows)]
-        for end in [
-            r"Programs\OpenAI\Codex\bin",
-            r"Microsoft\WinGet\Links",
-            r"Roaming\npm",
-        ] {
-            assert!(dirs.iter().any(|d| d.ends_with(end)), "{end}");
-        }
     }
 
     #[test]
