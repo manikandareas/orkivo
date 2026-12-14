@@ -1275,14 +1275,18 @@ mod tests {
             "writes must not block"
         );
 
-        // B stays responsive while A's writer thread is stuck.
-        let echo_p = profile(&e, r#"read l; echo "got:$l""#).await;
+        // B stays responsive while A's writer thread is stuck. The clock starts once B runs:
+        // macOS holds the first run of a just-written script for a security check, which took
+        // 0.2 s idle and over 2 s right after a build.
+        let echo_p = profile(&e, r#"echo ready; read l; echo "got:$l""#).await;
         let ev_b = Events::default();
         let b = e
             .sup
             .start(&e.ws, &echo_p, 24, 80, ev_b.sink())
             .await
             .unwrap();
+        ev_b.wait_for("B ready", |ev| ev.text().contains("ready"))
+            .await;
         let t1 = Instant::now();
         e.sup.write(&b.id, b"ping\n").unwrap();
         e.sup.resize(&a.id, 30, 90).unwrap();
