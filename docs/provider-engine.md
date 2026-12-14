@@ -6,7 +6,7 @@ title: Provider engine
 
 # Provider engine (Codex app-server and Claude Code control protocol)
 
-Status: **Accepted** plan (human, 2026-12-14), see [ADR 0024](adr/0024-provider-engine.md). Nothing here is built yet. Decisions on the open questions are in §14.
+Status: **Accepted** plan (human, 2026-12-14), see [ADR 0024](adr/0024-provider-engine.md). P0, P1 and P2 are built (§10); P3 to P5 are not. Decisions on the open questions are in §14.
 
 This document describes how Orkivo talks to Codex and Claude Code the way [T3 Code](https://github.com/pingdotgg/t3code) (MIT) does, rewritten in Rust inside `orkivo-core`, so that the CLIs' own features keep working in Orkivo: permission modes, approvals, interrupt, steering, background terminals and tasks, resume, fork, revert, compact, models, usage and sign-in state.
 
@@ -59,10 +59,10 @@ flowchart LR
 | `wire.rs` | spawn with an argv array, env and cwd; own OS session (`setsid`) plus descendant tracking and a crash registry (Unix), or a Job Object (Windows); reader task with a 4 MiB line cap; bounded write queue; stderr tail; transcript recorder (built in P0) |
 | `rpc.rs` | JSON-RPC client for Codex: id allocation, pending map of `oneshot` senders, timeouts, server-request dispatch, notification fan-out |
 | `codex.rs` | `CodexDriver`: one `codex app-server` per Codex account (`CODEX_HOME`), many threads in it; maps §6 features |
-| `claude.rs` | `ClaudeDriver`: one `claude` process per chat; control request/response correlation by `request_id`; maps §6 features |
+| `claude.rs` (built in P2) | `Session`: one `claude` process per chat, kept idle between replies (ADR 0020); control request/response correlation by `request_id`; maps §6 features |
 | `replay.rs` (`#[cfg(test)]`) | runs a driver against a recorded `*.ndjson` transcript instead of a process |
 
-`cli_chat.rs` keeps chat storage, attachments, project memory, previews and charts. Its process and parsing code moves into `engine/`. `chat_permission.rs` (the MCP approval helper) is removed in phase P2: approvals use the `stdio` path, as T3 Code does (§14). The one-shot `codex app-server` client in `usage.rs` (ADR 0017: `model/list`, `account/rateLimits/read`, `account/usage/read`) moves onto the engine in P1. Process cleanup is in `wire.rs` (§8).
+`cli_chat.rs` keeps chat storage, attachments, project memory, previews and charts. Its process and parsing code moved into `engine/` (Claude in P2). `chat_permission.rs` (the MCP approval helper) was removed in P2: approvals use the `stdio` path, as T3 Code does (§14). The one-shot `codex app-server` client in `usage.rs` (ADR 0017: `model/list`, `account/rateLimits/read`, `account/usage/read`) moves onto the engine in P1. Process cleanup is in `wire.rs` (§8).
 
 Protocol types are hand-written `serde` structs for the methods Orkivo uses, with unknown fields ignored and unknown notifications logged at debug level and dropped. They are not generated from the whole schema (110 client methods for Codex 0.177.4).
 
@@ -118,7 +118,7 @@ Control messages (client → CLI), correlated by `request_id`:
 -> {"type":"control_request","request_id":"o-1","request":{"subtype":"initialize","hooks":{}}}
 <- {"type":"control_response","response":{"subtype":"success","request_id":"o-1","response":{"account":{"subscriptionType":"Claude Pro","apiProvider":"firstParty",…},"models":[…],"commands":[…],"current_permission_mode":"default","claude_code_version":"2.1.332"}}}
 ```
-Subtypes used: `initialize`, `interrupt`, `set_permission_mode {mode}`, `set_model {model}`, `apply_flag_settings {settings}` (effort, fast), `stop_task {task_id}`, `rewind_files {user_message_id, dry_run}`, `mcp_status`, `mcp_reconnect {serverName}`, `mcp_toggle {serverName, enabled}`, `rename_session {title, session_id}`, `get_context_usage`.
+Subtypes used: `initialize`, `interrupt`, `set_permission_mode {mode}` (built in P2); later phases: `stop_task {task_id}`, `rewind_files {user_message_id, dry_run}`, `mcp_status`, `mcp_reconnect {serverName}`, `mcp_toggle {serverName, enabled}`, `rename_session {title, session_id}`, `get_context_usage`. `set_model {model}` and `apply_flag_settings {settings}` are not used: another model or effort starts a new process with `--resume` (as ADR 0020), because `set_model` is not in the Agent SDK's documented control types and the `apply_flag_settings` shape was not verified.
 
 User message:
 ```json
@@ -140,7 +140,7 @@ Output lines handled: `system` (`init`, `status`, `compact_boundary`, `api_retry
 
 ## 5. Runtime modes
 
-The chat stores `runtimeMode` and `plan`. Changing them mid-chat applies to the next turn (Codex) or at once through `set_permission_mode` (Claude).
+The chat stores `runtimeMode` and `plan`. Changing them mid-chat applies to the next turn: Codex gets them with `turn/start`, Claude's running process gets `set_permission_mode` before the next message. Switching into or out of full access starts a new Claude process (with `--resume`), since only a process started with `--allow-dangerously-skip-permissions` may bypass permissions.
 
 | Orkivo mode | Codex `turn/start` | Claude permission mode |
 |---|---|---|
@@ -148,7 +148,7 @@ The chat stores `runtimeMode` and `plan`. Changing them mid-chat applies to the 
 | Accept edits (`auto-accept-edits`) | `approvalPolicy:"on-request"`, `sandboxPolicy:{type:"workspaceWrite"}` | `acceptEdits` |
 | Auto (`auto`) | `approvalPolicy:"on-request"`, `approvalsReviewer:"auto_review"`, `workspaceWrite` | `auto` |
 | Full access (`full-access`) | granular `approvalPolicy` (`mcp_elicitations:true`, rest `false`), `sandboxPolicy:{type:"dangerFullAccess"}` | `bypassPermissions` (needs `--allow-dangerously-skip-permissions`) |
-| Plan (`plan`, a toggle beside the mode) | `collaborationMode:{mode:"plan"\|"default",settings:{model,reasoning_effort}}` on every turn, so turning Plan off ends it; `settings.model` is the chat's model or the one `thread/start` / `thread/resume` reported; the plan streams as `item/plan/delta` (built) | `plan`; approving `ExitPlanMode` restores the previous mode |
+| Plan (`plan`, a toggle beside the mode) | `collaborationMode:{mode:"plan"\|"default",settings:{model,reasoning_effort}}` on every turn, so turning Plan off ends it; `settings.model` is the chat's model or the one `thread/start` / `thread/resume` reported; the plan streams as `item/plan/delta` (built) | `plan` (built); allowing `ExitPlanMode` answers with `updatedPermissions:[{type:"setMode",mode:<runtime mode>,destination:"session"}]` and turns the chat's Plan off |
 
 Full access is off by default and needs an explicit confirmation per chat. Orkivo always sends a mode: the spike showed both CLIs otherwise follow the user's own settings (for example `defaultMode: auto` in `~/.claude/settings.json`).
 
@@ -164,7 +164,7 @@ Status column: ✅ verified in the 2026-12-14 spikes, ◻ from the protocol and 
 | Plan / quota | `account/rateLimits/read`, `account/rateLimits/updated` | `rate_limit_event`, `get_context_usage` | ✅ both |
 | Sign in | `account/login/start` → browser, `account/login/completed`, `account/login/cancel` | `claude auth login` on a PTY (ADR 0021, unchanged) | ◻ / ✅ (existing) |
 | Sign out | `account/logout` | `claude auth logout` | ◻ |
-| Models and effort | `model/list` (`supportedReasoningEfforts`, `defaultReasoningEffort`); `model`, `effort` on `turn/start` | `initialize.models` (`supportedEffortLevels`); `--effort` (built), `set_model`, `apply_flag_settings` with the driver | ✅ Codex, Claude `--effort` |
+| Models and effort | `model/list` (`supportedReasoningEfforts`, `defaultReasoningEffort`); `model`, `effort` on `turn/start` | `initialize.models` (`supportedEffortLevels`); `--model`, `--effort` on a new process with `--resume` (built) | ✅ Codex, Claude `--effort` |
 | Slash commands / skills | `skills/list` | `initialize.commands` | ◻ |
 
 ### 6.2 Turns
@@ -236,7 +236,7 @@ Added fields, all `#[serde(default)]` so existing chats load unchanged:
 | Field | Type | Meaning |
 |---|---|---|
 | `runtimeMode` | `"approval-required" \| "auto-accept-edits" \| "auto" \| "full-access"` | default `approval-required` |
-| `plan` | `bool` | default `false`; Codex only |
+| `plan` | `bool` | default `false`; both providers (Claude turns it off when the plan is allowed) |
 | `effort` | `string` | "" = the model's default; one CLI argument, never starting with `-`; cleared when the model or account changes |
 | `messages[].usage` | `{input, cachedInput, output, reasoning}?` | tokens of the reply, summed over its model calls (Codex `thread/tokenUsage/updated` → `last`) |
 | `messages[].turnId` | `string?` | Codex turn id or Claude message uuid, for revert and fork |
@@ -249,10 +249,10 @@ Background tasks are not stored; they end with the process.
 | Command | Change |
 |---|---|
 | `chat_send(id, text, attachments, onEvent)` | unchanged signature; if a turn is running it steers instead |
-| `chat_stop(id)` | Codex (built): `turn/interrupt`, then `thread/backgroundTerminals/terminate` for the commands this turn started; the app-server stays. Claude: `interrupt` instead of the kill, with the Claude driver |
+| `chat_stop(id)` | Codex (built): `turn/interrupt`, then `thread/backgroundTerminals/terminate` for the commands this turn started; the app-server stays. Claude (built): open requests denied, `interrupt`, then up to 5 s for the `result`; the process stays for the next message, or is ended when no `result` comes |
 | `chat_permission(id, allow, answers?)` | unchanged (built): the id is Orkivo's, never the CLI's. "Allow for this session" stays in the chat view, which answers later requests of the same kind (`Command`, `Edit`, `Permissions`) itself |
-| `chat_set_mode(id, mode, confirm)` | built; full access needs `confirm: true`, sent after a confirmation dialog. Plan (interaction mode) not yet |
-| `chat_set_effort(id, effort)`, `chat_set_plan(id, plan)` | built; the model picker has an Effort group when the model lists levels, Plan is a toggle in Codex chats |
+| `chat_set_mode(id, mode, confirm)` | built for both providers; full access needs `confirm: true`, sent after a confirmation dialog |
+| `chat_set_effort(id, effort)`, `chat_set_plan(id, plan)` | built; the model picker has an Effort group when the model lists levels, Plan is a toggle in every chat |
 | `chat_tasks(id)` / `chat_task_stop(id, taskId?)` | new; no `taskId` = stop all |
 | `chat_fork(id, messageIndex?)`, `chat_revert(id, messageIndex)`, `chat_compact(id)`, `chat_rename(id, title)` | new |
 | `account_status(provider, accountId?)` | new; starts the engine without a thread and returns sign-in, plan and quota |
@@ -291,7 +291,7 @@ Each phase ends with QA, native smoke on macOS, Linux and Windows, and human app
 |---|---|---|
 | **P0 Foundations** (built 2026-12-14) | `wire.rs` (session, descendant tracking, crash registry swept at app start, Windows Job Object, transcript recorder), `rpc.rs`, `replay.rs`, `version.rs`, `examples/record_transcript.rs` | G0: an agent's `sleep 300` is gone after interrupt, chat close and an Orkivo crash, on all three systems, for both CLIs |
 | **P1 Codex engine** (built 2026-12-14, `engine/codex.rs`) | app-server per account, thread per chat, turns, streaming, approvals, questions, interrupt, resume, models, usage, quota; remove `codex exec`; move `usage.rs`'s app-server calls onto the engine; runtime mode picker, effort, Plan, tokens per reply | G1: replay fixtures pass in CI; native turn, deny, interrupt, resume on all three systems |
-| **P2 Claude engine** | control protocol on the persistent process: `initialize`, `set_permission_mode`, `set_model`, `apply_flag_settings`, `interrupt` (instead of kill), `can_use_tool` over stdio replacing the MCP helper, plan mode and `ExitPlanMode` | G2: allow, allow for session, deny, question and plan exit work natively on all three systems; `chat_permission.rs` removed |
+| **P2 Claude engine** (built 2026-12-14, `engine/claude.rs`) | control protocol on the persistent process: `initialize`, `set_permission_mode`, `interrupt` (instead of kill); model and effort by restart with `--resume` (§4.2), `can_use_tool` over stdio replacing the MCP helper, plan mode and `ExitPlanMode` | G2: allow, allow for session, deny, question and plan exit work natively on all three systems; `chat_permission.rs` removed |
 | **P3 Background work** | Codex background terminals (experimental API), Claude tasks and `stop_task`, task panel, reaper rule | G3: every started task or terminal is listed and stoppable, and none survives chat close |
 | **P4 Thread operations** | steer, fork, revert, compact, rename, MCP status and reconnect | G4: replay fixtures per operation |
 | **P5 Sign-in in-band** | onboarding and accounts use `account/read` / `initialize`; Codex sign-in through `account/login/start` / `account/login/completed` / `account/login/cancel` instead of `codex login` on a PTY | G5: Codex sign-in, cancel and a pasted-code-free browser flow on all three systems; Claude sign-in unchanged (`claude auth login`) |
@@ -344,6 +344,10 @@ Version check read `0.177.4` from Codex's `initialize` user agent and `2.1.332` 
 ### G1, 2026-12-14, macOS arm64
 
 Replay tests (`cargo test -p orkivo-core engine::codex`, in CI): a reply with steps and summed tokens, Plan with effort and leaving Plan, declined and allowed approvals, a question, an MCP form, a request for another thread, Stop with only this turn's command terminated, resume with the chat's mode and model, a failed turn, and a Codex below the floor. Native (`native_codex`, ignored by default; `ORKIVO_NATIVE_CODEX=$(which codex) cargo test -p orkivo-core native_codex -- --ignored`), codex-cli 0.177.4: reply with `low` effort and its tokens, declined command (file not written), Plan (no file written), Stop during `sleep 300` (gone after Stop), and resume in a new app-server (the thread remembered the first reply): all passed in 32.6 s. Linux and Windows native: not run.
+
+### G2, 2026-12-14, macOS arm64
+
+Native, no quota (no model call), Claude Code 2.1.332: the argv of §4.2 without `-p`, with `--mcp-config {"mcpServers":{}} --strict-mcp-config`, answered `initialize` (`claude_code_version`, `current_permission_mode:"default"`), `set_permission_mode {mode:"plan"}` and `interrupt` with `success`. Replay tests (`cargo test -p orkivo-core engine::claude`, in CI): a reply with steps and its session, deny / allow / question / MCP form / unknown request, Plan switched in place and left by allowing `ExitPlanMode`, Stop that interrupts and keeps the process, a failed reply that closes it, a Claude below the floor; plus a fake CLI on Unix that checks process reuse, restart on changed settings, Stop and failure. Native turns (`native_claude`, ignored by default; `ORKIVO_NATIVE_CLAUDE=$(which claude) cargo test -p orkivo-core native_claude -- --ignored`: Claude Code 2.1.332 with `haiku`): Write denied (file not written), Write allowed (file written), `AskUserQuestion` answered (reply used the answer), Plan left by allowing `ExitPlanMode` (chat's Plan turned off), Stop mid-stream (process kept and answered the next message): all passed in 33.8 s. Linux and Windows native: not run.
 
 ## 14. Decisions (human, 2026-12-14)
 

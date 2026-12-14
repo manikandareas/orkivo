@@ -3,7 +3,6 @@
 //! No Tauri dependency.
 pub mod accounts;
 pub mod archive_preview;
-pub mod chat_permission;
 pub mod cli_chat;
 pub mod dbhub;
 pub mod engine;

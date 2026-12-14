@@ -1515,7 +1515,7 @@ fn chat_set_effort<Rt: tauri::Runtime>(
     Ok(cli_chat::set_effort(&chats_dir(&app)?, &id, &effort)?)
 }
 
-/// Whether Codex only plans in the chat's next replies; refused while a reply is running.
+/// Whether the AI only plans in the chat's next replies; refused while a reply is running.
 #[tauri::command]
 fn chat_set_plan<Rt: tauri::Runtime>(
     app: tauri::AppHandle<Rt>,
@@ -1675,7 +1675,7 @@ fn chat_delete<Rt: tauri::Runtime>(
     if runs.0.lock().unwrap().contains_key(&id) {
         return Err(orkivo_core::Error::InvalidInput("Stop the reply first.".into()).into());
     }
-    cli_chat::close_idle(Some(&id));
+    orkivo_core::engine::claude::close_idle(Some(&id));
     Ok(cli_chat::delete(&chats_dir(&app)?, &id)?)
 }
 
@@ -1804,7 +1804,7 @@ async fn delete_all_data<Rt: tauri::Runtime>(
     if !sup.active_ids().is_empty() || !runs.is_idle() {
         return Err(orkivo_core::Error::Busy.into());
     }
-    cli_chat::close_idle(None);
+    orkivo_core::engine::claude::close_idle(None);
     match std::fs::remove_dir_all(chats_dir(&app)?) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             return Err(orkivo_core::Error::from(e).into());
@@ -2349,13 +2349,6 @@ fn init_state(db: &std::path::Path) -> Result<(Store, Sup), orkivo_core::Error> 
     Ok((store, sup))
 }
 
-pub const CHAT_PERMISSION_ARG: &str = orkivo_core::chat_permission::MCP_ARG;
-
-/// Helper mode: the MCP server Claude Code asks for per-action approval in Chats.
-pub fn chat_permission_server() {
-    orkivo_core::chat_permission::run_mcp_server();
-}
-
 /// Helper mode for the session-only Claude status line. It handles bounded stdin and stores
 /// only the documented rate limit fields. The GUI and provider are never started here.
 #[cfg(unix)]
@@ -2419,9 +2412,6 @@ pub fn run() {
             if let Ok(executable) = std::env::current_exe() {
                 sup.configure_claude_usage(executable, db);
             }
-            if let Ok(executable) = std::env::current_exe() {
-                cli_chat::configure_permission_helper(&executable);
-            }
             // End what provider engines left running when Orkivo last crashed (ADR 0024).
             #[cfg(unix)]
             {
@@ -2458,7 +2448,7 @@ pub fn run() {
                 && let Some(runs) = app.try_state::<ChatRuns>()
             {
                 runs.cancel_all();
-                cli_chat::close_idle(None);
+                orkivo_core::engine::claude::close_idle(None);
                 orkivo_core::engine::codex::close_all();
             }
             if let tauri::RunEvent::Exit = event

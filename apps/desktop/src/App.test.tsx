@@ -1471,13 +1471,16 @@ test("Chats: Claude Code default login is preselected; the first message starts 
   await user.click(screen.getByRole("button", { name: "MCP on" }));
   expect(await screen.findByRole("button", { name: "MCP off" })).toBeVisible();
   expect(calls.find((c) => c.cmd === "chat_set_mcp_off")?.args).toEqual({ id: "c1", off: true });
+  // Claude chats have the same permission modes and Plan as Codex chats.
+  expect(screen.getByRole("combobox", { name: "Permissions" })).toHaveValue("approval-required");
+  expect(screen.getByRole("button", { name: "Plan" })).toBeVisible();
   // The account can be switched in a running chat too, from the same menu, which says what switching does.
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   await user.click(chatPicker);
   expect(await screen.findByText(/Switching starts a new conversation/)).toBeVisible();
   await user.click(screen.getByRole("menuitemradio", { name: "Codex - default" }));
   expect(calls.find((c) => c.cmd === "chat_set_account")?.args).toEqual({ id: "c1", provider: "codex", accountId: null });
-  // A Codex chat asks before commands and edits until the user picks another mode; full access needs a confirmation.
+  // A chat asks before commands and edits until the user picks another mode; full access needs a confirmation.
   const modes = await screen.findByRole("combobox", { name: "Permissions" });
   expect(modes).toHaveValue("approval-required");
   await user.selectOptions(modes, "auto");
@@ -1492,7 +1495,7 @@ test("Chats: Claude Code default login is preselected; the first message starts 
   expect(await screen.findByRole("menuitemradio", { name: /Default effort/ })).toBeVisible();
   await user.click(screen.getByRole("menuitemradio", { name: /^high/ }));
   expect(calls.find((c) => c.cmd === "chat_set_effort")?.args).toEqual({ id: "c1", effort: "high" });
-  // Plan: Codex plans first and changes nothing until it is turned off.
+  // Plan: the AI plans first and changes nothing until it is turned off.
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   await user.click(screen.getByRole("button", { name: "Plan" }));
   expect(calls.find((c) => c.cmd === "chat_set_plan")?.args).toEqual({ id: "c1", plan: true });

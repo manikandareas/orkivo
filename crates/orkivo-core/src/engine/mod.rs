@@ -1,5 +1,6 @@
 //! Provider engine (ADR 0024, docs/provider-engine.md): long-lived Codex app-server and
 //! Claude Code processes, spoken to over their own stdio protocols as T3 Code does.
+pub mod claude;
 pub mod codex;
 #[cfg(test)]
 pub(crate) mod replay;

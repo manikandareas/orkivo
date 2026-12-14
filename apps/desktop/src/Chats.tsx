@@ -224,7 +224,7 @@ function Home({ initialFolder, visible, targets, recent, label, onOpen, onStart,
 function PlanToggle({ plan, disabled, onChange }: { plan: boolean; disabled?: boolean; onChange: (plan: boolean) => void }) {
   return (
     <button type="button" aria-pressed={plan} disabled={disabled} className={`${pill} disabled:opacity-50 ${plan ? "border-primary text-foreground" : ""}`} onClick={() => onChange(!plan)}
-      title={plan ? "Plan is on: Codex plans and changes nothing. Turn it off to carry the plan out" : "Turn on to have Codex plan first, without changing anything"}>
+      title={plan ? "Plan is on: the AI plans and changes nothing. Turn it off, or allow the plan when asked, to carry it out" : "Turn on to have the AI plan first, without changing anything"}>
       <ListChecks aria-hidden className="mr-1 inline size-3.5" />Plan
     </button>
   );
@@ -242,7 +242,7 @@ function McpToggle({ off, disabled, onChange }: { off: boolean; disabled?: boole
 const MODES: { mode: RuntimeMode; label: string; title: string }[] = [
   { mode: "approval-required", label: "Ask first", title: "Asks before running commands or editing files" },
   { mode: "auto-accept-edits", label: "Accept edits", title: "Edits files in the chat folder without asking; asks for anything else" },
-  { mode: "auto", label: "Auto", title: "Codex's own reviewer decides what needs your OK" },
+  { mode: "auto", label: "Auto", title: "The provider's own reviewer decides what needs your OK" },
   { mode: "full-access", label: "Full access", title: "No sandbox and no questions: the AI can change anything your account can" },
 ];
 
@@ -473,10 +473,10 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
             onModel={(m) => void api.chatSetModel(id, m).then(setChat, (e) => setError(errorMessage(e)))}
             effort={chat.effort ?? ""} onEffort={(e) => void api.chatSetEffort(id, e).then(setChat, (err) => setError(errorMessage(err)))} />}
           footer={<><ProjectMemory chatId={id} provider={chat.provider} />
-            {chat.provider === "codex" && <PlanToggle plan={!!chat.plan} disabled={!!pending}
-              onChange={(plan) => void api.chatSetPlan(id, plan).then(setChat, (e) => setError(errorMessage(e)))} />}
-            {chat.provider === "codex" && <ModeSelect mode={chat.runtimeMode ?? "approval-required"} disabled={!!pending}
-              onChange={(mode, confirmed) => void api.chatSetMode(id, mode, confirmed).then(setChat, (e) => setError(errorMessage(e)))} />}
+            <PlanToggle plan={!!chat.plan} disabled={!!pending}
+              onChange={(plan) => void api.chatSetPlan(id, plan).then(setChat, (e) => setError(errorMessage(e)))} />
+            <ModeSelect mode={chat.runtimeMode ?? "approval-required"} disabled={!!pending}
+              onChange={(mode, confirmed) => void api.chatSetMode(id, mode, confirmed).then(setChat, (e) => setError(errorMessage(e)))} />
             {chat.provider === "claudeCode" && <McpToggle off={!!chat.mcpOff} disabled={!!pending}
               onChange={(off) => void api.chatSetMcpOff(id, off).then(setChat, (e) => setError(errorMessage(e)))} />}
             <span className="truncate text-xs text-muted-foreground" title={chat.folder}><FolderOpen aria-hidden className="inline size-3" /> {baseName(chat.folder)}</span></>} />

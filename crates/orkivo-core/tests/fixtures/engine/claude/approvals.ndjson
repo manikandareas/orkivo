@@ -1,0 +1,17 @@
+{"type": "transcript_start", "provider": "claudeCode", "protocol": "claude.stream-json+control", "version": "2.1.332", "scenario": "approvals", "note": "Hand-written from frames seen with Claude Code 2.1.332 on 2026-12-14; ids and paths replaced."}
+{"type":"expect_outbound","frame":{"type":"control_request","request_id":"o-1","request":{"subtype":"initialize","hooks":{}}}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"hook_started","hook_name":"SessionStart:startup"}}
+{"type":"emit_inbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"o-1","response":{"account":{"subscriptionType":"Claude Pro","apiProvider":"firstParty"},"claude_code_version":"2.1.332","current_permission_mode":"default","models":[],"commands":[]}}}}
+{"type":"expect_outbound","frame":{"type":"user","message":{"role":"user","content":"Tidy up"},"parent_tool_use_id":null}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"init","session_id":"s1","cwd":"/data/chat","mcp_servers":[]}}
+{"type":"emit_inbound","frame":{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm notes.txt","description":"Delete notes"},"permission_suggestions":[],"tool_use_id":"tu1"}}}
+{"type":"expect_outbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"r1","response":{"behavior":"deny","message":"The user declined this action in Orkivo.","interrupt":false}}}}
+{"type":"emit_inbound","frame":{"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"/data/chat/a.md","content":"x"},"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}],"tool_use_id":"tu2"}}}
+{"type":"expect_outbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"r2","response":{"behavior":"allow","updatedInput":{"file_path":"/data/chat/a.md","content":"x"}}}}}
+{"type":"emit_inbound","frame":{"type":"control_request","request_id":"r3","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which color?","header":"Color","multiSelect":false,"options":[{"label":"Blue","description":"Calm"},{"label":"Red","description":"Loud"}]}]},"tool_use_id":"tu3"}}}
+{"type":"expect_outbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"r3","response":{"behavior":"allow","updatedInput":{"questions":[{"question":"Which color?","header":"Color","multiSelect":false,"options":[{"label":"Blue","description":"Calm"},{"label":"Red","description":"Loud"}]}],"answers":{"Which color?":"Blue"}}}}}}
+{"type":"emit_inbound","frame":{"type":"control_request","request_id":"r4","request":{"subtype":"elicitation","mcp_server_name":"db","message":"Password?","requested_schema":{"type":"object","properties":{}}}}}
+{"type":"expect_outbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"r4","response":{"action":"decline"}}}}
+{"type":"emit_inbound","frame":{"type":"control_request","request_id":"r5","request":{"subtype":"hook_callback","callback_id":"h1","input":{}}}}
+{"type":"expect_outbound","frame":{"type":"control_response","response":{"subtype":"error","request_id":"r5","error":"not supported by Orkivo"}}}
+{"type":"emit_inbound","frame":{"type":"result","subtype":"success","is_error":false,"result":"Done.","session_id":"s1"}}
