@@ -8,6 +8,7 @@
 //!   scrollback for re-attaching after a UI reload.
 //! - writer: bounded input queue -> PTY. A child that never reads stalls only this thread.
 //! - waiter: polls for exit, cleans the process group, drains output, persists the end state.
+use crate::plain_path;
 use crate::provider::{ProviderKind, Support, recheck_executable};
 use crate::pty::{self, Pty};
 use crate::storage::{SessionLaunchInfo, SessionRecord, SessionState, Store, validate_dir};
@@ -86,7 +87,8 @@ struct Session {
     cd_hint: Mutex<Option<String>>,
     state: Mutex<SessionState>,
     input: SyncSender<Vec<u8>>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
+    /// `None` once closed, which Windows does as soon as the child exits (see `wait_loop`).
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
     #[cfg(unix)] // process-group signals are Unix-only
     pid: Option<u32>,
@@ -162,7 +164,7 @@ impl LaunchOptions {
             args = vec!["--model".into(), m.into()];
         }
         // Accept `~/…` as typed in the UI; anything else must already be absolute.
-        let home = std::env::var("HOME").ok();
+        let home = std::env::home_dir().map(|h| h.to_string_lossy().into_owned());
         let dir = config_dir
             .map(|d| match (d.strip_prefix("~/"), &home) {
                 (Some(rest), Some(h)) => validate_dir(&format!("{h}/{rest}")),
@@ -346,7 +348,7 @@ impl Supervisor {
             .await?;
         rec.state = SessionState::Running.as_str().into();
         let launch_info = SessionLaunchInfo {
-            workspace_folder: cwd.to_string_lossy().into_owned(),
+            workspace_folder: plain_path(&cwd.to_string_lossy()).to_owned(),
             profile_label: profile.label,
             account_name,
             config_dir,
@@ -377,7 +379,7 @@ impl Supervisor {
         let pty = pty::spawn(std::slice::from_ref(&shell), &cwd, TERM_ENV, rows, cols)?;
         let id = uuid::Uuid::new_v4().to_string();
         let info = SessionLaunchInfo {
-            workspace_folder: cwd.to_string_lossy().into_owned(),
+            workspace_folder: plain_path(&cwd.to_string_lossy()).to_owned(),
             profile_label: "Shell".into(),
             account_name: None,
             config_dir: None,
@@ -398,9 +400,8 @@ impl Supervisor {
     ) -> Result<String> {
         crate::ssh_hosts::check_destination(&host.destination)?;
         pty::size(rows, cols)?;
-        let home = std::env::var("HOME")
-            .ok()
-            .and_then(|home| validate_dir(&home).ok())
+        let home = std::env::home_dir()
+            .filter(|home| home.is_dir())
             .unwrap_or_else(|| PathBuf::from("/"));
         let pty = pty::spawn(&host.argv(), &home, TERM_ENV, rows, cols)?;
         let id = uuid::Uuid::new_v4().to_string();
@@ -444,8 +445,7 @@ impl Supervisor {
             ));
         }
         let dir = validate_dir(dir)?.to_string_lossy().into_owned();
-        // Windows canonical paths carry a `\\?\` prefix that shells and users do not expect.
-        let dir = dir.strip_prefix(r"\\?\").map_or(dir.clone(), str::to_owned);
+        let dir = plain_path(&dir).to_owned();
         self.write(id, cd_command(&dir)?.as_bytes())?;
         *s.cd_hint.lock().unwrap() = Some(dir.clone());
         Ok(dir)
@@ -477,7 +477,7 @@ impl Supervisor {
             input: in_tx,
             #[cfg(unix)]
             pid: child.process_id(),
-            master: Mutex::new(master),
+            master: Mutex::new(Some(master)),
             child: Mutex::new(child),
             flow: Mutex::new(Flow {
                 sent: 0,
@@ -542,6 +542,14 @@ impl Supervisor {
             s.flow.lock().unwrap().draining = true;
             s.flow_cv.notify_all();
         }
+        // Windows has no process group to signal: closing the ConPTY ends what still runs in this
+        // terminal, and is also the only thing that ends its output. Waiting for the last `Arc` to
+        // drop would deadlock, because the output thread holds one until the output ends.
+        #[cfg(windows)]
+        {
+            let master = s.master.lock().unwrap().take();
+            drop(master); // outside the lock: closing can block until the output is read
+        }
         // Remaining output is bounded (channel + kernel buffer). A process that escaped the
         // group could hold the PTY open, so do not wait forever.
         let _ = fwd_done.recv_timeout(Duration::from_secs(2));
@@ -585,6 +593,8 @@ impl Supervisor {
         let s = self.get(id)?;
         let master = s.master.lock().unwrap();
         master
+            .as_ref()
+            .ok_or(Error::NotRunning)?
             .resize(size)
             .map_err(|e| Error::Io(format!("pty: {e}")))
     }
@@ -1400,5 +1410,39 @@ mod launch_options_tests {
             opts(None, Some("gpt-5")).validate().unwrap().0,
             ["--model", "gpt-5"]
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// Stopping a pane must end what still runs inside it, not only the shell.
+    #[test]
+    fn stop_ends_processes_started_in_the_shell() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let store = rt.block_on(Store::open(&tmp.path().join("t.db"))).unwrap();
+        let sup = Supervisor::new(store, rt.handle().clone(), Limits::default());
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let id = sup
+            .start_shell(&dir, 24, 80, Arc::new(|_: SessionEvent| {}))
+            .unwrap();
+        // Answer ConPTY's cursor question, then start a program that keeps writing to a file.
+        sup.write(&id, b"\x1b[1;1Rping -t 127.0.0.1 > ping.log\r")
+            .unwrap();
+        let log = tmp.path().join("ping.log");
+        let size = || std::fs::metadata(&log).map_or(0, |m| m.len());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while size() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(size() > 0, "ping did not start");
+
+        assert!(sup.shutdown(Duration::from_secs(10)).is_empty());
+        std::thread::sleep(Duration::from_secs(1));
+        let after_stop = size();
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(size(), after_stop, "ping outlived its terminal");
     }
 }

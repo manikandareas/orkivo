@@ -1,6 +1,6 @@
 //! SQLite storage: migrations, workspaces, connection profiles and session metadata.
 use crate::provider::ProviderKind;
-use crate::{Error, Result};
+use crate::{Error, Result, plain_path};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -171,6 +171,14 @@ impl Store {
             .run(&pool)
             .await
             .map_err(|e| Error::Storage(e.to_string()))?;
+        // Folders saved before `plain_path`: drop `\\?\` from drive paths. Not a migration file, so an
+        // older Orkivo can still open the database.
+        sqlx::query(
+            r"UPDATE workspaces SET root_path = substr(root_path, 5)
+              WHERE substr(root_path, 1, 4) = '\\?\' AND substr(root_path, 6, 1) = ':'",
+        )
+        .execute(&pool)
+        .await?;
         Ok(Self { pool })
     }
 
@@ -193,7 +201,7 @@ impl Store {
         let name = validate_name(&input.name)?;
         let root = match input.root_path.as_deref().map(str::trim) {
             None | Some("") => None,
-            Some(p) => Some(validate_dir(p)?.to_string_lossy().into_owned()),
+            Some(p) => Some(plain_path(&validate_dir(p)?.to_string_lossy()).to_owned()),
         };
         let id = uuid::Uuid::new_v4().to_string();
         Ok(sqlx::query_as(
@@ -657,7 +665,7 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(
             (list[0].id.as_str(), list[0].root_path.as_deref()),
-            ("w1", Some(dir.as_str()))
+            ("w1", Some(plain_path(&dir)))
         );
         store.create_workspace(ws("New", None)).await.unwrap();
     }

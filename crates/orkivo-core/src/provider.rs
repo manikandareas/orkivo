@@ -133,31 +133,42 @@ pub fn detect(kind: ProviderKind, search_path: Option<&OsStr>) -> ProviderStatus
     }
 }
 
-/// PATH plus the folders the official installers and Homebrew use, after the user's own and
-/// without duplicates. An app opened from the Dock or a desktop launcher gets a minimal PATH
-/// without them, so an installed CLI would look missing. Windows keeps PATH as it is.
+/// PATH plus the folders the official installers and package managers use, after the user's own
+/// and without duplicates. An app opened from the Dock or a desktop launcher gets a minimal PATH
+/// without them, and on Windows a running app never sees a PATH changed by an installer, so an
+/// installed CLI would look missing.
 pub fn search_path() -> Option<OsString> {
-    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
-    #[cfg(unix)]
-    let dirs = {
-        let mut dirs = dirs;
-        let mut extra: Vec<PathBuf> = Vec::new();
-        if let Some(home) = std::env::var_os("HOME") {
-            extra.push(PathBuf::from(home).join(".local/bin"));
+    for d in installer_dirs() {
+        if !dirs.contains(&d) {
+            dirs.push(d);
         }
-        extra.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
-        #[cfg(target_os = "linux")]
-        extra.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin"));
-        for d in extra {
-            if !dirs.contains(&d) {
-                dirs.push(d);
-            }
-        }
-        dirs
-    };
+    }
     std::env::join_paths(dirs).ok()
+}
+
+fn installer_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::home_dir() {
+        dirs.push(home.join(".local").join("bin"));
+    }
+    #[cfg(unix)]
+    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    #[cfg(target_os = "linux")]
+    dirs.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin"));
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            dirs.push(local.join(r"Programs\OpenAI\Codex\bin"));
+            dirs.push(local.join(r"Microsoft\WinGet\Links"));
+        }
+        if let Some(roaming) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            dirs.push(roaming.join("npm"));
+        }
+    }
+    dirs
 }
 
 /// Finds the provider executable on a PATH-style value.
@@ -337,6 +348,30 @@ pub(crate) fn write_script(path: &Path, text: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+#[cfg(test)]
+mod search_path_tests {
+    use super::*;
+
+    #[test]
+    fn search_path_keeps_path_and_adds_installer_folders() {
+        let dirs: Vec<PathBuf> = std::env::split_paths(&search_path().unwrap()).collect();
+        for d in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+            assert!(dirs.contains(&d), "{}", d.display());
+        }
+        assert!(dirs.contains(&std::env::home_dir().unwrap().join(".local").join("bin")));
+        #[cfg(unix)]
+        assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
+        #[cfg(windows)]
+        for end in [
+            r"Programs\OpenAI\Codex\bin",
+            r"Microsoft\WinGet\Links",
+            r"Roaming\npm",
+        ] {
+            assert!(dirs.iter().any(|d| d.ends_with(end)), "{end}");
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     #[cfg(unix)]
@@ -491,17 +526,6 @@ mod tests {
         std::os::unix::fs::symlink(tmp.path().join("other"), &link).unwrap();
         let swapped = verify_executable(&link).unwrap();
         assert_ne!(swapped.path, t.path);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn search_path_keeps_path_and_adds_installer_folders() {
-        let dirs: Vec<PathBuf> = std::env::split_paths(&search_path().unwrap()).collect();
-        for d in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
-            assert!(dirs.contains(&d), "{}", d.display());
-        }
-        assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
-        assert!(dirs.iter().any(|d| d.ends_with(".local/bin")));
     }
 
     #[test]
