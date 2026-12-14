@@ -210,31 +210,14 @@ pub async fn codex_usage(_: &Store, _: &str) -> Result<CodexUsage> {
 #[cfg(unix)]
 mod codex {
     use super::*;
-    use crate::{
-        provider::{ProviderKind, recheck_executable},
-        pty::kill_session,
-        storage::validate_dir,
-    };
+    use crate::{engine::rpc::RpcError, provider::ProviderKind, storage::validate_dir};
     use serde_json::{Value, json};
-    use std::{path::Path, process::Stdio, time::Duration};
+    use std::{path::Path, time::Duration};
     #[cfg(target_os = "linux")]
     use tokio::sync::Mutex;
-    use tokio::{
-        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-        process::{ChildStdin, Command},
-    };
 
     #[cfg(target_os = "linux")]
     static REFRESH: Mutex<()> = Mutex::const_new(());
-    const OUTPUT_LIMIT: u64 = 512 * 1024;
-
-    struct SessionCleanup(u32);
-
-    impl Drop for SessionCleanup {
-        fn drop(&mut self) {
-            kill_session(self.0);
-        }
-    }
 
     #[cfg(target_os = "linux")]
     pub(super) async fn read(store: &Store, account_id: &str) -> Result<CodexUsage> {
@@ -287,6 +270,20 @@ mod codex {
                     display_name: model["displayName"].as_str().unwrap_or(id).into(),
                     description: model_description(model),
                     is_default: model["isDefault"].as_bool().unwrap_or(false),
+                    efforts: model["supportedReasoningEfforts"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|e| {
+                            Some(EffortInfo {
+                                id: e["reasoningEffort"].as_str()?.chars().take(32).collect(),
+                                description: model_description(e),
+                            })
+                        })
+                        .collect(),
+                    default_effort: model["defaultReasoningEffort"]
+                        .as_str()
+                        .map(|e| e.chars().take(32).collect()),
                 })
             })
             .collect())
@@ -306,110 +303,29 @@ mod codex {
 
     const TIMED_OUT: &str = "Codex did not answer in time.";
 
-    /// Runs `codex app-server` for one login and returns the result of each method, called in order.
+    /// The result of each method, called in order on the login's Codex engine (ADR 0024), which
+    /// chats share. `None`: Codex answered that method with an error.
     async fn app_server(
         store: &Store,
         home: Option<&Path>,
         methods: &[&str],
     ) -> Result<Vec<Option<Value>>> {
-        let profile = store
-            .list_profiles()
-            .await?
-            .into_iter()
-            .find(|profile| profile.provider_kind == ProviderKind::Codex.as_str())
-            .ok_or_else(|| {
-                Error::InvalidInput("Confirm the Codex executable in Accounts first.".into())
-            })?;
-        let executable =
-            recheck_executable(Path::new(&profile.executable_path), &profile.fingerprint)?;
-        let mut command = Command::new(executable.path);
-        crate::no_window(command.as_std_mut());
-        if let Some(home) = home {
-            command.env("CODEX_HOME", home);
-        }
-        command
-            .args(["app-server", "--listen", "stdio://"])
-            .env_remove("OPENAI_API_KEY")
-            .env_remove("CODEX_API_KEY")
-            .env_remove("CODEX_ACCESS_TOKEN")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        // SAFETY: setsid is an async-signal-safe syscall on Linux and macOS. The hook does no I/O or allocation.
-        unsafe {
-            command.pre_exec(|| rustix::process::setsid().map(|_| ()).map_err(Into::into));
-        }
-        let mut child = command
-            .spawn()
-            .map_err(|_| Error::Io("Could not start Codex for usage.".into()))?;
-        let cleanup = SessionCleanup(
-            child
-                .id()
-                .ok_or_else(|| Error::Io("Codex exited during startup.".into()))?,
-        );
-        let mut stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(10), async {
-            let mut reader = BufReader::new(stdout.take(OUTPUT_LIMIT));
-            let mut line = Vec::new();
-            request(
-                &mut stdin,
-                json!({"id": 1, "method": "initialize", "params": {"clientInfo": {
-                    "name": "orkivo", "title": "Orkivo", "version": env!("CARGO_PKG_VERSION")
-                }}}),
-            )
-            .await?;
-            response(&mut reader, &mut line, 1)
-                .await?
-                .ok_or_else(|| Error::Io("Codex refused initialization.".into()))?;
-            request(&mut stdin, json!({"method": "initialized", "params": {}})).await?;
-            let mut results = Vec::new();
-            for (id, method) in (2u64..).zip(methods) {
-                // Codex 0.166+ rejects a request without `params`.
-                request(
-                    &mut stdin,
-                    json!({"id": id, "method": method, "params": {}}),
-                )
-                .await?;
-                results.push(response(&mut reader, &mut line, id).await?);
-            }
-            Ok::<_, Error>(results)
-        })
-        .await;
-        drop(stdin);
-        drop(cleanup);
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-        result.map_err(|_| Error::Io(TIMED_OUT.into()))?
-    }
-
-    async fn request(input: &mut ChildStdin, message: Value) -> Result<()> {
-        let mut bytes = message.to_string().into_bytes();
-        bytes.push(b'\n');
-        input
-            .write_all(&bytes)
-            .await
-            .map_err(|_| Error::Io("Codex connection closed.".into()))
-    }
-
-    async fn response(
-        reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
-        line: &mut Vec<u8>,
-        id: u64,
-    ) -> Result<Option<Value>> {
-        loop {
-            line.clear();
-            if reader.read_until(b'\n', line).await.unwrap_or(0) == 0 {
-                return Err(Error::Io("Codex did not answer.".into()));
-            }
-            if let Ok(mut message) = serde_json::from_slice::<Value>(line)
-                && message["id"].as_u64() == Some(id)
-                && message.get("method").is_none()
+        let home = home.map(|h| h.to_string_lossy().into_owned());
+        let engine = crate::engine::codex::engine(store, home.as_deref()).await?;
+        let mut results = Vec::new();
+        for method in methods {
+            // Codex 0.166+ rejects a request without `params`.
+            match engine
+                .request(method, json!({}), Duration::from_secs(10))
+                .await
             {
-                return Ok(message.get_mut("result").map(Value::take));
+                Ok(value) => results.push(Some(value)),
+                Err(RpcError::Remote { .. }) => results.push(None),
+                Err(RpcError::Timeout) => return Err(Error::Io(TIMED_OUT.into())),
+                Err(RpcError::Closed) => return Err(Error::Io("Codex did not answer.".into())),
             }
         }
+        Ok(results)
     }
 
     #[cfg(target_os = "linux")]
@@ -455,6 +371,17 @@ pub struct ModelInfo {
     /// The provider's one-line summary, shown under the name in the picker.
     pub description: Option<String>,
     pub is_default: bool,
+    /// Reasoning effort levels the model offers (Codex); empty where the CLI lists none.
+    pub efforts: Vec<EffortInfo>,
+    pub default_effort: Option<String>,
+}
+
+/// One reasoning effort level of a model.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EffortInfo {
+    pub id: String,
+    pub description: Option<String>,
 }
 
 /// A provider's model summary, trimmed and bounded: it is CLI output shown in the UI.
@@ -539,6 +466,18 @@ fn parse_claude_models(v: &serde_json::Value) -> Vec<ModelInfo> {
                 display_name: m["displayName"].as_str().unwrap_or(id).into(),
                 description: model_description(m),
                 is_default,
+                efforts: m["supportedEffortLevels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| {
+                        Some(EffortInfo {
+                            id: e.as_str()?.chars().take(32).collect(),
+                            description: None,
+                        })
+                    })
+                    .collect(),
+                default_effort: None,
             })
         })
         .collect()

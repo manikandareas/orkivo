@@ -140,7 +140,7 @@ Output lines handled: `system` (`init`, `status`, `compact_boundary`, `api_retry
 
 ## 5. Runtime modes
 
-The chat stores `runtimeMode` and `interactionMode`. Changing them mid-chat applies to the next turn (Codex) or at once through `set_permission_mode` (Claude).
+The chat stores `runtimeMode` and `plan`. Changing them mid-chat applies to the next turn (Codex) or at once through `set_permission_mode` (Claude).
 
 | Orkivo mode | Codex `turn/start` | Claude permission mode |
 |---|---|---|
@@ -148,7 +148,7 @@ The chat stores `runtimeMode` and `interactionMode`. Changing them mid-chat appl
 | Accept edits (`auto-accept-edits`) | `approvalPolicy:"on-request"`, `sandboxPolicy:{type:"workspaceWrite"}` | `acceptEdits` |
 | Auto (`auto`) | `approvalPolicy:"on-request"`, `approvalsReviewer:"auto_review"`, `workspaceWrite` | `auto` |
 | Full access (`full-access`) | granular `approvalPolicy` (`mcp_elicitations:true`, rest `false`), `sandboxPolicy:{type:"dangerFullAccess"}` | `bypassPermissions` (needs `--allow-dangerously-skip-permissions`) |
-| Plan (interaction mode) | `collaborationMode:{mode:"plan",settings:{model,reasoning_effort}}` | `plan`; approving `ExitPlanMode` restores the previous mode |
+| Plan (`plan`, a toggle beside the mode) | `collaborationMode:{mode:"plan"\|"default",settings:{model,reasoning_effort}}` on every turn, so turning Plan off ends it; `settings.model` is the chat's model or the one `thread/start` / `thread/resume` reported; the plan streams as `item/plan/delta` (built) | `plan`; approving `ExitPlanMode` restores the previous mode |
 
 Full access is off by default and needs an explicit confirmation per chat. Orkivo always sends a mode: the spike showed both CLIs otherwise follow the user's own settings (for example `defaultMode: auto` in `~/.claude/settings.json`).
 
@@ -164,7 +164,7 @@ Status column: ✅ verified in the 2026-12-14 spikes, ◻ from the protocol and 
 | Plan / quota | `account/rateLimits/read`, `account/rateLimits/updated` | `rate_limit_event`, `get_context_usage` | ✅ both |
 | Sign in | `account/login/start` → browser, `account/login/completed`, `account/login/cancel` | `claude auth login` on a PTY (ADR 0021, unchanged) | ◻ / ✅ (existing) |
 | Sign out | `account/logout` | `claude auth logout` | ◻ |
-| Models and effort | `model/list`; `model`, `effort` on `turn/start` | `initialize.models`; `set_model`; `apply_flag_settings` | ◻ |
+| Models and effort | `model/list` (`supportedReasoningEfforts`, `defaultReasoningEffort`); `model`, `effort` on `turn/start` | `initialize.models` (`supportedEffortLevels`); `--effort` (built), `set_model`, `apply_flag_settings` with the driver | ✅ Codex, Claude `--effort` |
 | Slash commands / skills | `skills/list` | `initialize.commands` | ◻ |
 
 ### 6.2 Turns
@@ -223,22 +223,9 @@ UI rule (from T3 Code): one pending request per item; a request still open when 
 
 Turning tasks on for Claude means removing `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` (ADR 0020). The idle reaper then must not end a Claude process that has live tasks, and the chat shows them in a panel with Stop buttons. If a Codex build answers `thread/backgroundTerminals/*` with "method not found", the panel lists only the commands seen in the turn's items and Stop falls back to interrupting the turn.
 
-### 6.7 User shell commands (Codex)
+### 6.7 Not supported
 
-`thread/shellCommand {threadId, command, timeoutMs?}` runs a command the user types in a Codex chat, as Codex's own `!` prompt does (decision 2026-12-14). This is an exception to ARCHITECTURE.md's "no generic shell execution IPC", recorded in ADR 0024, with these limits:
-- only from the chat composer, typed by the user with a leading `!`; never from agent output, links, files or another page;
-- Codex chats only, in the chat's folder; Claude has no such request in stream-json, so Claude chats send `!` text as a normal message;
-- command at most 4 KiB, no control characters; `timeoutMs` at most 10 minutes; output bounded like a turn (2 MiB) and shown as a step;
-- it runs as the user, like a terminal; the composer says so before the first use in a chat;
-- the runtime mode does not apply, because the user ran it.
-
-| Feature | Codex | Claude Code | |
-|---|---|---|---|
-| User shell command | `thread/shellCommand` | ✗ | ◻ |
-
-### 6.8 Not supported in the first version
-
-Review mode (`review/start`), subagent trees beyond showing their steps, realtime, and goals.
+User shell commands (`thread/shellCommand`, Codex's `!` prompt): left out by decision (2026-12-14). Review mode (`review/start`), subagent trees beyond showing their steps, realtime, and goals.
 
 ## 7. Data model and IPC
 
@@ -249,8 +236,9 @@ Added fields, all `#[serde(default)]` so existing chats load unchanged:
 | Field | Type | Meaning |
 |---|---|---|
 | `runtimeMode` | `"approval-required" \| "auto-accept-edits" \| "auto" \| "full-access"` | default `approval-required` |
-| `interactionMode` | `"default" \| "plan"` | default `default` |
-| `effort` | `string?` | validated against the provider's list |
+| `plan` | `bool` | default `false`; Codex only |
+| `effort` | `string` | "" = the model's default; one CLI argument, never starting with `-`; cleared when the model or account changes |
+| `messages[].usage` | `{input, cachedInput, output, reasoning}?` | tokens of the reply, summed over its model calls (Codex `thread/tokenUsage/updated` → `last`) |
 | `messages[].turnId` | `string?` | Codex turn id or Claude message uuid, for revert and fork |
 | `messages[].stopped` | `bool` | the turn was interrupted |
 
@@ -261,13 +249,12 @@ Background tasks are not stored; they end with the process.
 | Command | Change |
 |---|---|
 | `chat_send(id, text, attachments, onEvent)` | unchanged signature; if a turn is running it steers instead |
-| `chat_interrupt(id)` | new; replaces `chat_stop`'s kill with `turn/interrupt` / `interrupt`; the process stays for the next turn |
-| `chat_permission(id, requestId, decision, answers?)` | `decision`: `allowOnce \| allowSession \| deny \| stop`; `requestId` is the engine's id, never the CLI's |
-| `chat_set_mode(id, runtimeMode, interactionMode)` | new; full access needs `confirm: true` |
-| `chat_set_model(id, model, effort?)` | extended with effort |
+| `chat_stop(id)` | Codex (built): `turn/interrupt`, then `thread/backgroundTerminals/terminate` for the commands this turn started; the app-server stays. Claude: `interrupt` instead of the kill, with the Claude driver |
+| `chat_permission(id, allow, answers?)` | unchanged (built): the id is Orkivo's, never the CLI's. "Allow for this session" stays in the chat view, which answers later requests of the same kind (`Command`, `Edit`, `Permissions`) itself |
+| `chat_set_mode(id, mode, confirm)` | built; full access needs `confirm: true`, sent after a confirmation dialog. Plan (interaction mode) not yet |
+| `chat_set_effort(id, effort)`, `chat_set_plan(id, plan)` | built; the model picker has an Effort group when the model lists levels, Plan is a toggle in Codex chats |
 | `chat_tasks(id)` / `chat_task_stop(id, taskId?)` | new; no `taskId` = stop all |
 | `chat_fork(id, messageIndex?)`, `chat_revert(id, messageIndex)`, `chat_compact(id)`, `chat_rename(id, title)` | new |
-| `chat_shell(id, command)` | new, Codex chats only, limits in §6.7 |
 | `account_status(provider, accountId?)` | new; starts the engine without a thread and returns sign-in, plan and quota |
 | `account_login_start(provider=codex, accountId?)` / `account_login_cancel` | new for Codex; Claude keeps the PTY sign-in |
 
@@ -303,7 +290,7 @@ Each phase ends with QA, native smoke on macOS, Linux and Windows, and human app
 | Phase | Scope | Gate |
 |---|---|---|
 | **P0 Foundations** (built 2026-12-14) | `wire.rs` (session, descendant tracking, crash registry swept at app start, Windows Job Object, transcript recorder), `rpc.rs`, `replay.rs`, `version.rs`, `examples/record_transcript.rs` | G0: an agent's `sleep 300` is gone after interrupt, chat close and an Orkivo crash, on all three systems, for both CLIs |
-| **P1 Codex engine** | app-server per account, thread per chat, turns, streaming, approvals, questions, interrupt, resume, models, effort, usage, quota, `!` shell commands; remove `codex exec`; move `usage.rs`'s app-server calls onto the engine; runtime mode picker | G1: replay fixtures pass in CI; native turn, deny, interrupt, resume, shell command on all three systems |
+| **P1 Codex engine** (built 2026-12-14, `engine/codex.rs`) | app-server per account, thread per chat, turns, streaming, approvals, questions, interrupt, resume, models, usage, quota; remove `codex exec`; move `usage.rs`'s app-server calls onto the engine; runtime mode picker, effort, Plan, tokens per reply | G1: replay fixtures pass in CI; native turn, deny, interrupt, resume on all three systems |
 | **P2 Claude engine** | control protocol on the persistent process: `initialize`, `set_permission_mode`, `set_model`, `apply_flag_settings`, `interrupt` (instead of kill), `can_use_tool` over stdio replacing the MCP helper, plan mode and `ExitPlanMode` | G2: allow, allow for session, deny, question and plan exit work natively on all three systems; `chat_permission.rs` removed |
 | **P3 Background work** | Codex background terminals (experimental API), Claude tasks and `stop_task`, task panel, reaper rule | G3: every started task or terminal is listed and stoppable, and none survives chat close |
 | **P4 Thread operations** | steer, fork, revert, compact, rename, MCP status and reconnect | G4: replay fixtures per operation |
@@ -354,15 +341,19 @@ Unit tests (`cargo test -p orkivo-core engine::`; Unix only, so CI runs them on 
 
 Version check read `0.177.4` from Codex's `initialize` user agent and `2.1.332` from Claude's `initialize`. Linux and Windows native runs: not run.
 
+### G1, 2026-12-14, macOS arm64
+
+Replay tests (`cargo test -p orkivo-core engine::codex`, in CI): a reply with steps and summed tokens, Plan with effort and leaving Plan, declined and allowed approvals, a question, an MCP form, a request for another thread, Stop with only this turn's command terminated, resume with the chat's mode and model, a failed turn, and a Codex below the floor. Native (`native_codex`, ignored by default; `ORKIVO_NATIVE_CODEX=$(which codex) cargo test -p orkivo-core native_codex -- --ignored`), codex-cli 0.177.4: reply with `low` effort and its tokens, declined command (file not written), Plan (no file written), Stop during `sleep 300` (gone after Stop), and resume in a new app-server (the thread remembered the first reply): all passed in 32.6 s. Linux and Windows native: not run.
+
 ## 14. Decisions (human, 2026-12-14)
 
 1. **Claude approvals follow T3 Code:** `--permission-prompt-tool=stdio` and `can_use_tool`. The MCP approval helper is removed in P2.
 2. **Codex background terminals ship** on the experimental API (`experimentalApi: true`), with the fallback in §6.6.
-3. **User shell commands are included** for Codex chats (`thread/shellCommand`), with the limits in §6.7.
+3. **User shell commands are left out.** An earlier decision the same day included them; the maintainer withdrew it.
 4. **Supported CLI versions are the ones Orkivo supports today.** Orkivo enforces no range yet (ADR 0003); the versions it has been checked with are codex-cli 0.174.0 (ADR 0003, 0008, 0015) and 0.177.4, and Claude Code 2.1.332 and 2.1.337. So:
    - floor: codex-cli **0.174.0**, Claude Code **2.1.332**; replay fixtures are recorded at the floor and at the newest tested version;
    - the engine reads the version from `initialize` (Codex `userAgent`, Claude `claude_code_version`); below the floor the chat says which version is needed and offers the update from onboarding (ADR 0021), instead of starting a turn;
    - newer versions are allowed; a feature whose method or control request is rejected is hidden for that chat (for example background terminals), and the drift check (§11) is run before each Orkivo release.
 5. **Codex sign-in moves to `account/login/start`** in P5.
 
-These change ARCHITECTURE.md (shell command exception) and ADR 0020 / 0021 as listed in ADR 0024.
+These change ADR 0020 and 0021 as listed in ADR 0024.

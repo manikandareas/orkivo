@@ -1,0 +1,1105 @@
+//! Codex driver (ADR 0024, docs/provider-engine.md §4.1, §5, §6): one `codex app-server` per
+//! login, one thread per chat, replies streamed as chat events, approvals and questions answered
+//! in the chat, and Stop that interrupts the turn and ends the commands it started.
+use super::rpc::{Incoming, Rpc, RpcError};
+use super::{RuntimeMode, version, wire};
+use crate::cli_chat::{Chat, ChatEvent, Message, PENDING, Step, TokenUsage};
+use crate::provider::ProviderKind;
+use crate::storage::Store;
+use crate::{Error, Result};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+const CALL: Duration = Duration::from_secs(60);
+const STOP_CALL: Duration = Duration::from_secs(10);
+/// An engine with no chat for this long is ended.
+const IDLE: Duration = Duration::from_secs(5 * 60);
+const TURN_LIMIT: Duration = Duration::from_secs(30 * 60);
+const MAX_REPLY: usize = 2 * 1024 * 1024;
+const MAX_STEPS: usize = 200;
+const DETAIL_CHARS: usize = 4000;
+/// Keys in the environment that would replace the account's own login.
+const API_KEYS: [&str; 3] = ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"];
+
+/// A running `codex app-server` for one login.
+pub struct Engine {
+    rpc: Rpc,
+    /// `None` in replay tests.
+    process: Option<wire::Process>,
+    routes: Arc<Mutex<HashMap<String, mpsc::Sender<Incoming>>>>,
+    /// Threads open in this app-server, with the model each runs.
+    loaded: Mutex<HashMap<String, String>>,
+    alive: Arc<AtomicBool>,
+    used: Mutex<Instant>,
+}
+
+type Key = (PathBuf, Option<String>);
+
+static ENGINES: LazyLock<tokio::sync::Mutex<HashMap<Key, Arc<Engine>>>> =
+    LazyLock::new(Default::default);
+
+/// The engine for this login, started on first use. `home`: the account's `CODEX_HOME`, `None`
+/// for Codex's own login. The executable is the confirmed one, fingerprint re-checked.
+pub async fn engine(store: &Store, home: Option<&str>) -> Result<Arc<Engine>> {
+    let cmd = crate::inventory::cli_command(store, ProviderKind::Codex, home).await?;
+    let program = PathBuf::from(cmd.as_std().get_program());
+    let key = (program.clone(), home.map(str::to_owned));
+    let mut all = ENGINES.lock().await;
+    if let Some(e) = all.get(&key).filter(|e| e.alive.load(Ordering::SeqCst)) {
+        e.touch();
+        return Ok(e.clone());
+    }
+    let e = Arc::new(Engine::start(program, home).await?);
+    all.insert(key.clone(), e.clone());
+    reap_when_idle(key, Arc::downgrade(&e));
+    Ok(e)
+}
+
+/// Ends every engine (Orkivo is quitting).
+pub fn close_all() {
+    if let Ok(mut all) = ENGINES.try_lock() {
+        all.clear();
+    }
+}
+
+fn reap_when_idle(key: Key, weak: Weak<Engine>) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let Some(e) = weak.upgrade() else { return };
+            let done = !e.alive.load(Ordering::SeqCst)
+                || (e.routes.lock().unwrap().is_empty() && e.used.lock().unwrap().elapsed() > IDLE);
+            if done {
+                let mut all = ENGINES.lock().await;
+                if all.get(&key).is_some_and(|x| Arc::ptr_eq(x, &e)) {
+                    all.remove(&key);
+                }
+                return;
+            }
+        }
+    });
+}
+
+impl Engine {
+    async fn start(program: PathBuf, home: Option<&str>) -> Result<Engine> {
+        let spec = wire::Spec {
+            program,
+            args: vec!["app-server".into()],
+            cwd: std::env::temp_dir(),
+            env: home
+                .map(|h| vec![(ProviderKind::Codex.home_env().to_owned(), h.to_owned())])
+                .unwrap_or_default(),
+            env_remove: API_KEYS.map(str::to_owned).to_vec(),
+            #[cfg(unix)]
+            registry: wire::registry::configured(),
+            #[cfg(not(unix))]
+            registry: None,
+        };
+        let (process, out, inbound) = wire::spawn(&spec, None)?;
+        let engine = Engine::connect(out, inbound, Some(process));
+        engine.handshake().await?;
+        Ok(engine)
+    }
+
+    /// Wires an engine to a transport: a CLI's pipes, or a replay in tests.
+    pub(crate) fn connect(
+        out: wire::Outbox,
+        inbound: mpsc::Receiver<Value>,
+        process: Option<wire::Process>,
+    ) -> Engine {
+        let (rpc, incoming) = Rpc::start(out, inbound);
+        let routes: Arc<Mutex<HashMap<String, mpsc::Sender<Incoming>>>> = Arc::default();
+        let alive = Arc::new(AtomicBool::new(true));
+        tokio::spawn(route(incoming, routes.clone(), rpc.clone(), alive.clone()));
+        Engine {
+            rpc,
+            process,
+            routes,
+            loaded: Mutex::default(),
+            alive,
+            used: Mutex::new(Instant::now()),
+        }
+    }
+
+    pub(crate) async fn handshake(&self) -> Result<()> {
+        let init = self
+            .rpc
+            .request(
+                "initialize",
+                json!({
+                    "clientInfo": {"name": "orkivo", "title": "Orkivo", "version": env!("CARGO_PKG_VERSION")},
+                    "capabilities": {"experimentalApi": true, "optOutNotificationMethods": ["turn/diff/updated"]},
+                }),
+                CALL,
+            )
+            .await?;
+        version::check(
+            ProviderKind::Codex,
+            init["userAgent"].as_str().unwrap_or(""),
+        )?;
+        self.rpc.notify("initialized", None).await
+    }
+
+    fn touch(&self) {
+        *self.used.lock().unwrap() = Instant::now();
+    }
+
+    /// One request outside a turn (`model/list`, `account/rateLimits/read`, …).
+    pub async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> std::result::Result<Value, RpcError> {
+        self.touch();
+        self.rpc.request(method, params, timeout).await
+    }
+
+    /// The chat's thread in this engine, resumed if the chat has one, otherwise started; with
+    /// the model it runs.
+    async fn thread(&self, chat: &mut Chat) -> Result<(String, String)> {
+        if let Some(id) = chat.session.clone() {
+            if let Some(model) = self.loaded.lock().unwrap().get(&id) {
+                return Ok((id, model.clone()));
+            }
+            match self
+                .rpc
+                .request(
+                    "thread/resume",
+                    json!({"threadId": id, "cwd": chat.folder, "excludeTurns": true}),
+                    CALL,
+                )
+                .await
+            {
+                Ok(resumed) => {
+                    let model = resumed["model"].as_str().unwrap_or_default().to_owned();
+                    self.loaded
+                        .lock()
+                        .unwrap()
+                        .insert(id.clone(), model.clone());
+                    return Ok((id, model));
+                }
+                // shortcut: a thread Codex no longer has restarts without history; prepend the
+                // chat recap here too if users miss it.
+                Err(RpcError::Remote { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let mut params = json!({"cwd": chat.folder});
+        if !chat.model.is_empty() {
+            params["model"] = json!(chat.model);
+        }
+        let started = self.rpc.request("thread/start", params, CALL).await?;
+        let id = started["thread"]["id"]
+            .as_str()
+            .ok_or_else(|| Error::Io("Codex did not start a conversation.".into()))?
+            .to_owned();
+        let model = started["model"].as_str().unwrap_or_default().to_owned();
+        self.loaded
+            .lock()
+            .unwrap()
+            .insert(id.clone(), model.clone());
+        chat.session = Some(id.clone());
+        Ok((id, model))
+    }
+
+    /// Runs one reply in the chat's thread, streaming it to `emit` and into `reply`.
+    pub(crate) async fn turn(
+        &self,
+        chat: &mut Chat,
+        text: &str,
+        cancel: &CancellationToken,
+        reply: &mut Message,
+        emit: &mut impl FnMut(ChatEvent),
+    ) -> Result<()> {
+        self.touch();
+        let (thread, thread_model) = self.thread(chat).await?;
+        let (tx, mut rx) = mpsc::channel(256);
+        let _route = Route::add(&self.routes, &thread, tx);
+        let mut st = TurnState::default();
+        let mut params = mode_params(chat.runtime_mode);
+        params["threadId"] = json!(thread);
+        params["input"] = json!([{"type": "text", "text": text}]);
+        params["cwd"] = json!(chat.folder);
+        params["summary"] = json!("auto");
+        if !chat.model.is_empty() {
+            params["model"] = json!(chat.model);
+        }
+        if !chat.effort.is_empty() {
+            params["effort"] = json!(chat.effort);
+        }
+        // Sent on every turn, so turning Plan off also ends it in Codex (as T3 Code does).
+        let model = if chat.model.is_empty() {
+            &thread_model
+        } else {
+            &chat.model
+        };
+        if !model.is_empty() {
+            let mut settings = json!({"model": model});
+            if !chat.effort.is_empty() {
+                settings["reasoning_effort"] = json!(chat.effort);
+            }
+            params["collaborationMode"] = json!({
+                "mode": if chat.plan { "plan" } else { "default" },
+                "settings": settings,
+            });
+        }
+        let started = self.rpc.request("turn/start", params, CALL).await?;
+        st.turn = started["turn"]["id"].as_str().map(str::to_owned);
+        let limit = tokio::time::sleep(TURN_LIMIT);
+        tokio::pin!(limit);
+        let outcome = loop {
+            tokio::select! {
+                msg = rx.recv() => {
+                    let Some(msg) = msg else {
+                        break Err(Error::Io("Codex stopped unexpectedly.".into()));
+                    };
+                    if let Some(done) = self.handle(msg, &mut st, reply, emit).await {
+                        break done;
+                    }
+                }
+                () = cancel.cancelled() => {
+                    self.stop(&thread, &st, &mut rx).await;
+                    break Err(Error::Io("Stopped.".into()));
+                }
+                () = &mut limit => {
+                    self.stop(&thread, &st, &mut rx).await;
+                    break Err(Error::Io("The reply took longer than 30 minutes and was stopped.".into()));
+                }
+            }
+        };
+        // Questions still open are declined when their senders drop.
+        let mut pending = PENDING.lock().unwrap();
+        for id in &st.asks {
+            pending.remove(id);
+        }
+        drop(pending);
+        if st.usage != TokenUsage::default() {
+            reply.usage = Some(st.usage);
+        }
+        outcome
+    }
+
+    /// Handles one frame of the turn; `Some` when the turn is over.
+    async fn handle(
+        &self,
+        msg: Incoming,
+        st: &mut TurnState,
+        reply: &mut Message,
+        emit: &mut impl FnMut(ChatEvent),
+    ) -> Option<Result<()>> {
+        let (id, method, p) = match msg {
+            Incoming::Request { id, method, params } => (Some(id), method, params),
+            Incoming::Notification { method, params } => (None, method, params),
+        };
+        if let Some(id) = id {
+            self.ask(id, &method, &p, st, reply, emit);
+            return None;
+        }
+        let str_at = |ptr: &str| p.pointer(ptr).and_then(Value::as_str);
+        match method.as_str() {
+            "turn/completed" if st.turn.is_some() && str_at("/turn/id") == st.turn.as_deref() => {
+                return Some(match str_at("/turn/status") {
+                    Some("completed") => Ok(()),
+                    Some("interrupted") => Err(Error::Io("Stopped.".into())),
+                    _ => Err(Error::Io(
+                        str_at("/turn/error/message")
+                            .map(str::to_owned)
+                            .or(st.failed.take())
+                            .unwrap_or_else(|| "The reply failed.".into()),
+                    )),
+                });
+            }
+            "item/started" => self.item_started(&p["item"], st, reply, emit).await,
+            "item/completed" if str_at("/item/type") == Some("fileChange") => {
+                for path in changed_paths(&p["item"]) {
+                    push_step(reply, emit, "edit", format!("Edited {}", file_name(&path)));
+                }
+            }
+            // A plan (Plan mode) streams like a message.
+            "item/agentMessage/delta" | "item/plan/delta" => {
+                let delta = str_at("/delta").unwrap_or_default();
+                if reply.text.len() + delta.len() <= MAX_REPLY {
+                    reply.text.push_str(delta);
+                    emit(ChatEvent::Text { text: delta.into() });
+                }
+            }
+            "thread/tokenUsage/updated" => {
+                // `last` is one model call; a reply can make several.
+                let last = &p["tokenUsage"]["last"];
+                let n = |k: &str| last[k].as_u64().unwrap_or(0);
+                st.usage.input += n("inputTokens");
+                st.usage.cached_input += n("cachedInputTokens");
+                st.usage.output += n("outputTokens");
+                st.usage.reasoning += n("reasoningOutputTokens");
+            }
+            "error" => {
+                let message = str_at("/error/message").unwrap_or("Codex reported an error.");
+                if p["willRetry"].as_bool() == Some(true) {
+                    emit(ChatEvent::Waiting {
+                        text: Some(format!("Codex is trying again ({message})")),
+                    });
+                } else {
+                    st.failed = Some(message.chars().take(2000).collect());
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    async fn item_started(
+        &self,
+        item: &Value,
+        st: &mut TurnState,
+        reply: &mut Message,
+        emit: &mut impl FnMut(ChatEvent),
+    ) {
+        let str_at = |ptr: &str| item.pointer(ptr).and_then(Value::as_str);
+        match str_at("/type") {
+            Some("commandExecution") => {
+                if let Some(id) = str_at("/id") {
+                    st.commands.insert(id.to_owned());
+                }
+                let command = str_at("/commandActions/0/command")
+                    .or(str_at("/command"))
+                    .unwrap_or_default();
+                push_step(reply, emit, "command", format!("Ran {command}"));
+                // So a crash right after the start still finds the command (docs §8).
+                if let Some(process) = &self.process {
+                    process.track_now().await;
+                }
+            }
+            Some("fileChange") => {
+                if let Some(id) = str_at("/id") {
+                    st.changes.insert(id.to_owned(), changed_paths(item));
+                }
+            }
+            Some("webSearch") => push_step(
+                reply,
+                emit,
+                "web",
+                format!("Searched the web: {}", str_at("/query").unwrap_or_default()),
+            ),
+            Some("mcpToolCall") => push_step(
+                reply,
+                emit,
+                "tool",
+                format!(
+                    "Used {} ({})",
+                    str_at("/tool").unwrap_or_default(),
+                    str_at("/server").unwrap_or_default()
+                ),
+            ),
+            Some("agentMessage" | "plan")
+                if !reply.text.is_empty() && !reply.text.ends_with("\n\n") =>
+            {
+                let gap = if reply.text.ends_with('\n') {
+                    "\n"
+                } else {
+                    "\n\n"
+                };
+                reply.text.push_str(gap);
+                emit(ChatEvent::Text { text: gap.into() });
+            }
+            _ => {}
+        }
+    }
+
+    /// Shows a request from Codex in the chat; the user's answer (or none) goes back to Codex.
+    fn ask(
+        &self,
+        id: Value,
+        method: &str,
+        p: &Value,
+        st: &mut TurnState,
+        reply: &mut Message,
+        emit: &mut impl FnMut(ChatEvent),
+    ) {
+        let detail = |text: String| text.chars().take(DETAIL_CHARS).collect::<String>();
+        let (tool, step, detail, questions) = match method {
+            "item/commandExecution/requestApproval" | "execCommandApproval" => {
+                let command = match &p["command"] {
+                    Value::Array(parts) => parts
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    other => other.as_str().unwrap_or_default().to_owned(),
+                };
+                let mut text = command.clone();
+                if let Some(reason) = p["reason"].as_str() {
+                    text.push_str(&format!("\n\nWhy: {reason}"));
+                }
+                if let Some(cwd) = p["cwd"].as_str() {
+                    text.push_str(&format!("\nIn: {cwd}"));
+                }
+                (
+                    "Command",
+                    step("command", format!("Run {command}")),
+                    detail(text),
+                    None,
+                )
+            }
+            "item/fileChange/requestApproval" | "applyPatchApproval" => {
+                let mut paths: Vec<String> = p["itemId"]
+                    .as_str()
+                    .and_then(|i| st.changes.get(i).cloned())
+                    .unwrap_or_default();
+                if let Some(changes) = p["fileChanges"].as_object() {
+                    paths.extend(changes.keys().cloned());
+                }
+                let mut text = paths.join("\n");
+                if let Some(reason) = p["reason"].as_str() {
+                    text.push_str(&format!("\n\nWhy: {reason}"));
+                }
+                ("Edit", step("edit", "Edit files"), detail(text), None)
+            }
+            "item/permissions/requestApproval" => {
+                let mut text = serde_json::to_string_pretty(&p["permissions"]).unwrap_or_default();
+                if let Some(reason) = p["reason"].as_str() {
+                    text.push_str(&format!("\n\nWhy: {reason}"));
+                }
+                (
+                    "Permissions",
+                    step("tool", "Use more permissions"),
+                    detail(text),
+                    None,
+                )
+            }
+            "item/tool/requestUserInput" => {
+                let questions: Vec<Value> = p["questions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|q| {
+                        json!({
+                            "question": q["question"],
+                            "header": q["header"],
+                            "multiSelect": false,
+                            "options": q["options"].as_array().map(|o| o.iter().map(|o| json!({
+                                "label": o["label"], "description": o["description"],
+                            })).collect::<Vec<_>>()),
+                        })
+                    })
+                    .collect();
+                (
+                    "Question",
+                    step("tool", "Answer a question"),
+                    String::new(),
+                    Some(Value::from(questions)),
+                )
+            }
+            _ => {
+                // MCP forms (elicitation) and anything newer: declined, and said so.
+                if method == "mcpServer/elicitation/request" {
+                    let label = "An MCP server asked for input; Orkivo declined it.".to_owned();
+                    push_step(reply, emit, "tool", label);
+                }
+                let rpc = self.rpc.clone();
+                let (method, p) = (method.to_owned(), p.clone());
+                tokio::spawn(async move { refuse(&rpc, id, &method, &p).await });
+                return;
+            }
+        };
+        let key = uuid::Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
+        PENDING.lock().unwrap().insert(key.clone(), tx);
+        st.asks.push(key.clone());
+        emit(ChatEvent::Permission {
+            id: key,
+            tool: tool.into(),
+            step,
+            detail,
+            questions,
+        });
+        let rpc = self.rpc.clone();
+        let (method, p) = (method.to_owned(), p.clone());
+        tokio::spawn(async move {
+            let reply = rx.await.unwrap_or(None);
+            let _ = match answer(&method, &p, reply) {
+                Some(result) => rpc.respond(id, result).await,
+                None => refuse(&rpc, id, &method, &p).await,
+            };
+        });
+    }
+
+    /// Stop: interrupt the turn, then end the commands it started, which Codex keeps running
+    /// after an interrupt (docs/provider-engine.md §8), and wait briefly for the turn to end.
+    async fn stop(&self, thread: &str, st: &TurnState, rx: &mut mpsc::Receiver<Incoming>) {
+        if let Some(turn) = &st.turn {
+            let _ = self
+                .rpc
+                .request(
+                    "turn/interrupt",
+                    json!({"threadId": thread, "turnId": turn}),
+                    STOP_CALL,
+                )
+                .await;
+        }
+        if let Ok(list) = self
+            .rpc
+            .request(
+                "thread/backgroundTerminals/list",
+                json!({"threadId": thread}),
+                STOP_CALL,
+            )
+            .await
+        {
+            for t in list["data"].as_array().into_iter().flatten() {
+                if t["itemId"]
+                    .as_str()
+                    .is_some_and(|i| st.commands.contains(i))
+                {
+                    let _ = self
+                        .rpc
+                        .request(
+                            "thread/backgroundTerminals/terminate",
+                            json!({"threadId": thread, "processId": t["processId"]}),
+                            STOP_CALL,
+                        )
+                        .await;
+                }
+            }
+        }
+        let ended = async {
+            while let Some(msg) = rx.recv().await {
+                if let Incoming::Notification { method, params } = msg
+                    && method == "turn/completed"
+                    && params.pointer("/turn/id").and_then(Value::as_str) == st.turn.as_deref()
+                {
+                    return;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), ended).await;
+    }
+}
+
+#[derive(Default)]
+struct TurnState {
+    turn: Option<String>,
+    /// Commands this turn started (item ids), to end them on Stop.
+    commands: HashSet<String>,
+    /// File changes by item id, shown in an edit approval.
+    changes: HashMap<String, Vec<String>>,
+    /// Open questions in `PENDING`.
+    asks: Vec<String>,
+    failed: Option<String>,
+    usage: TokenUsage,
+}
+
+/// Keeps a thread's frames coming to one turn; removed when the turn ends.
+struct Route(Arc<Mutex<HashMap<String, mpsc::Sender<Incoming>>>>, String);
+
+impl Route {
+    fn add(
+        routes: &Arc<Mutex<HashMap<String, mpsc::Sender<Incoming>>>>,
+        thread: &str,
+        tx: mpsc::Sender<Incoming>,
+    ) -> Route {
+        routes.lock().unwrap().insert(thread.to_owned(), tx);
+        Route(routes.clone(), thread.to_owned())
+    }
+}
+
+impl Drop for Route {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
+}
+
+/// Sends each frame to the turn of its thread. A request no turn waits for is declined.
+async fn route(
+    mut incoming: mpsc::Receiver<Incoming>,
+    routes: Arc<Mutex<HashMap<String, mpsc::Sender<Incoming>>>>,
+    rpc: Rpc,
+    alive: Arc<AtomicBool>,
+) {
+    while let Some(msg) = incoming.recv().await {
+        let params = match &msg {
+            Incoming::Notification { params, .. } | Incoming::Request { params, .. } => params,
+        };
+        let to = params
+            .get("threadId")
+            .and_then(Value::as_str)
+            .and_then(|t| routes.lock().unwrap().get(t).cloned());
+        let unsent = match to {
+            Some(tx) => tx.send(msg).await.err().map(|e| e.0),
+            None => Some(msg),
+        };
+        if let Some(Incoming::Request { id, method, params }) = unsent {
+            let _ = refuse(&rpc, id, &method, &params).await;
+        }
+    }
+    alive.store(false, Ordering::SeqCst);
+}
+
+/// The answer to a request the user allowed; `None` when there is no such answer.
+fn answer(method: &str, p: &Value, reply: Option<Value>) -> Option<Value> {
+    let reply = reply?;
+    Some(match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            json!({"decision": "accept"})
+        }
+        "execCommandApproval" | "applyPatchApproval" => json!({"decision": "approved"}),
+        "item/permissions/requestApproval" => {
+            json!({"permissions": p["permissions"], "scope": "turn"})
+        }
+        "item/tool/requestUserInput" => {
+            // The chat answers by question text (as for Claude); Codex wants question ids.
+            let mut answers = serde_json::Map::new();
+            for q in p["questions"].as_array().into_iter().flatten() {
+                if let (Some(id), Some(text)) = (
+                    q["id"].as_str(),
+                    q["question"].as_str().and_then(|t| reply.get(t)?.as_str()),
+                ) {
+                    answers.insert(id.into(), json!({"answers": [text]}));
+                }
+            }
+            json!({"answers": answers})
+        }
+        _ => return None,
+    })
+}
+
+/// Declines a request; never approves. Unknown requests get a JSON-RPC error.
+async fn refuse(rpc: &Rpc, id: Value, method: &str, _p: &Value) -> Result<()> {
+    let declined = match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            json!({"decision": "decline"})
+        }
+        "execCommandApproval" | "applyPatchApproval" => {
+            json!({"decision": {"denied": {"rejection": "The user declined this in Orkivo."}}})
+        }
+        "item/permissions/requestApproval" => json!({"permissions": {}, "scope": "turn"}),
+        "item/tool/requestUserInput" => json!({"answers": {}}),
+        "mcpServer/elicitation/request" => json!({"action": "decline"}),
+        _ => {
+            return rpc
+                .respond_error(id, -32601, "not supported by Orkivo")
+                .await;
+        }
+    };
+    rpc.respond(id, declined).await
+}
+
+/// `turn/start` approval and sandbox settings for a runtime mode (T3 Code's table).
+fn mode_params(mode: RuntimeMode) -> Value {
+    match mode {
+        RuntimeMode::ApprovalRequired => json!({
+            "approvalPolicy": "untrusted", "approvalsReviewer": "user",
+            "sandboxPolicy": {"type": "readOnly"},
+        }),
+        RuntimeMode::AutoAcceptEdits => json!({
+            "approvalPolicy": "on-request", "approvalsReviewer": "user",
+            "sandboxPolicy": {"type": "workspaceWrite"},
+        }),
+        RuntimeMode::Auto => json!({
+            "approvalPolicy": "on-request", "approvalsReviewer": "auto_review",
+            "sandboxPolicy": {"type": "workspaceWrite"},
+        }),
+        // `never` would also refuse MCP forms before Orkivo sees them.
+        RuntimeMode::FullAccess => json!({
+            "approvalPolicy": {"granular": {
+                "mcp_elicitations": true, "request_permissions": false, "rules": false,
+                "sandbox_approval": false, "skill_approval": false,
+            }},
+            "approvalsReviewer": "user",
+            "sandboxPolicy": {"type": "dangerFullAccess"},
+        }),
+    }
+}
+
+fn changed_paths(item: &Value) -> Vec<String> {
+    item["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["path"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+fn step(kind: &str, label: impl Into<String>) -> Step {
+    Step {
+        kind: kind.into(),
+        label: label.into().chars().take(300).collect(),
+    }
+}
+
+fn push_step(reply: &mut Message, emit: &mut impl FnMut(ChatEvent), kind: &str, label: String) {
+    if reply.steps.len() < MAX_STEPS {
+        let s = step(kind, label);
+        reply.steps.push(s.clone());
+        emit(ChatEvent::Step { step: s });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli_chat::answer_permission;
+    use crate::engine::{replay, wire};
+
+    fn engine(transcript: &'static str) -> (Engine, replay::Server) {
+        let (read, write, server) = replay::serve(transcript);
+        let (out, inbound) = wire::connect(read, write, CancellationToken::new(), None);
+        (Engine::connect(out, inbound, None), server)
+    }
+
+    fn chat(session: Option<&str>) -> Chat {
+        Chat {
+            id: uuid::Uuid::new_v4().to_string(),
+            provider: ProviderKind::Codex,
+            account_id: None,
+            model: String::new(),
+            folder: "/data/chat".into(),
+            title: "t".into(),
+            session: session.map(Into::into),
+            mcp_off: false,
+            runtime_mode: RuntimeMode::default(),
+            effort: String::new(),
+            plan: false,
+            updated_at: 0,
+            messages: vec![],
+        }
+    }
+
+    /// One turn; `on` sees each event (and may answer it or cancel the turn).
+    async fn turn(
+        e: &Engine,
+        chat: &mut Chat,
+        text: &str,
+        cancel: &CancellationToken,
+        mut on: impl FnMut(&ChatEvent),
+    ) -> (Result<()>, Message, Vec<ChatEvent>) {
+        let mut reply = Message::default();
+        let mut events = Vec::new();
+        let r = e
+            .turn(chat, text, cancel, &mut reply, &mut |ev| {
+                on(&ev);
+                events.push(ev);
+            })
+            .await;
+        (r, reply, events)
+    }
+
+    fn labels(m: &Message) -> Vec<&str> {
+        m.steps.iter().map(|s| s.label.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_reply_streams_its_text_and_steps_and_keeps_the_thread() {
+        let (e, server) = engine(include_str!(
+            "../../tests/fixtures/engine/codex/turn_text.ndjson"
+        ));
+        e.handshake().await.unwrap();
+        let mut c = chat(None);
+        let (r, reply, _) = turn(
+            &e,
+            &mut c,
+            "Count the notes",
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+        r.unwrap();
+        assert_eq!(reply.text, "Let me check.\n\nThere are 3.");
+        assert_eq!(
+            labels(&reply),
+            [
+                "Ran ls notes",
+                "Searched the web: note counting",
+                "Edited sum.md"
+            ]
+        );
+        assert_eq!(c.session.as_deref(), Some("t1"));
+        // Two model calls, summed.
+        assert_eq!(
+            reply.usage,
+            Some(TokenUsage {
+                input: 42021,
+                cached_input: 32048,
+                output: 80,
+                reasoning: 5
+            })
+        );
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn plan_mode_and_effort_go_with_each_turn_and_the_plan_shows_as_text() {
+        let (e, server) = engine(include_str!(
+            "../../tests/fixtures/engine/codex/plan_effort.ndjson"
+        ));
+        let mut c = chat(None);
+        c.plan = true;
+        c.effort = "high".into();
+        let none = CancellationToken::new();
+        let (r, reply, _) = turn(&e, &mut c, "Plan the notes summary", &none, |_| {}).await;
+        r.unwrap();
+        assert_eq!(
+            reply.text,
+            "Here is the plan.\n\n1. Read notes\n2. Write sum.md"
+        );
+        assert_eq!(reply.usage, None);
+        // Turning Plan off sends the default mode, which ends Plan in Codex.
+        c.plan = false;
+        let (r, _, _) = turn(&e, &mut c, "Do it", &none, |_| {}).await;
+        r.unwrap();
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn approvals_and_questions_are_answered_in_the_chat_and_never_approved_unasked() {
+        let (e, server) = engine(include_str!(
+            "../../tests/fixtures/engine/codex/approvals.ndjson"
+        ));
+        let mut c = chat(None);
+        let (r, reply, events) = turn(&e, &mut c, "Tidy up", &CancellationToken::new(), |ev| {
+            let ChatEvent::Permission { id, tool, .. } = ev else {
+                return;
+            };
+            let answers = (tool == "Question")
+                .then(|| HashMap::from([("Which color?".to_owned(), "Blue".to_owned())]));
+            answer_permission(id, tool != "Command", answers).unwrap();
+        })
+        .await;
+        r.unwrap();
+        let asked: Vec<(&str, &str)> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                ChatEvent::Permission { tool, step, .. } => {
+                    Some((tool.as_str(), step.label.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                ("Command", "Run /bin/zsh -lc \"rm notes.txt\""),
+                ("Question", "Answer a question"),
+                ("Edit", "Edit files"),
+            ]
+        );
+        let ChatEvent::Permission {
+            questions, detail, ..
+        } = &events[1]
+        else {
+            panic!()
+        };
+        assert_eq!(questions.as_ref().unwrap()[0]["options"][1]["label"], "Red");
+        assert!(detail.is_empty());
+        let ChatEvent::Permission { detail, .. } = &events[2] else {
+            panic!()
+        };
+        assert_eq!(detail, "/data/chat/a.md");
+        assert_eq!(
+            labels(&reply),
+            ["An MCP server asked for input; Orkivo declined it."]
+        );
+        let answered = |ev: &ChatEvent| match ev {
+            ChatEvent::Permission { id, .. } => !PENDING.lock().unwrap().contains_key(id),
+            _ => true,
+        };
+        assert!(events.iter().all(answered));
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn stop_interrupts_and_ends_only_the_commands_of_this_turn() {
+        let (e, server) = engine(include_str!(
+            "../../tests/fixtures/engine/codex/interrupt.ndjson"
+        ));
+        let mut c = chat(None);
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let (r, reply, _) = turn(&e, &mut c, "Run sleep 300", &cancel, |ev| {
+            if matches!(ev, ChatEvent::Text { .. }) {
+                stop.cancel();
+            }
+        })
+        .await;
+        assert_eq!(r.unwrap_err().to_string(), "Stopped.");
+        assert_eq!(reply.text, "Waiting");
+        server.finish().await; // "earlier" (npm run dev) was not terminated
+    }
+
+    #[tokio::test]
+    async fn a_saved_thread_is_resumed_once_with_the_chats_mode_and_failures_are_reported() {
+        let (e, server) = engine(include_str!(
+            "../../tests/fixtures/engine/codex/resume_failed.ndjson"
+        ));
+        let mut c = chat(Some("t9"));
+        c.runtime_mode = RuntimeMode::Auto;
+        c.model = "gpt-6.2-sol".into();
+        let (r, _, events) = turn(&e, &mut c, "Again", &CancellationToken::new(), |_| {}).await;
+        assert_eq!(r.unwrap_err().to_string(), "You've hit your usage limit.");
+        assert!(events.contains(&ChatEvent::Waiting {
+            text: Some("Codex is trying again (Reconnecting)".into())
+        }));
+        // Same engine, same thread: no second resume.
+        let (r, _, _) = turn(&e, &mut c, "Once more", &CancellationToken::new(), |_| {}).await;
+        r.unwrap();
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_codex_older_than_the_floor_is_refused() {
+        let (e, _server) = engine(concat!(
+            r#"{"type":"expect_outbound","frame":{"id":1,"method":"initialize","params":"<any>"}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"id":1,"result":{"userAgent":"orkivo/0.170.2 (Linux; x86_64)"}}}"#,
+            "\n"
+        ));
+        assert_eq!(e.handshake().await.unwrap_err().code(), "UNSUPPORTED");
+    }
+
+    /// The real Codex CLI (uses the login's quota): a reply with low effort and its tokens, a
+    /// declined command, Plan (nothing written), Stop during a running command, and resuming
+    /// the thread in a new app-server. Run by hand:
+    /// `ORKIVO_NATIVE_CODEX=$(which codex) cargo test -p orkivo-core native_codex -- --ignored`
+    #[tokio::test]
+    #[ignore = "runs the real Codex CLI and uses quota"]
+    async fn native_codex() {
+        let program =
+            PathBuf::from(std::env::var("ORKIVO_NATIVE_CODEX").expect("ORKIVO_NATIVE_CODEX"));
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = chat(None);
+        c.folder = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let e = Engine::start(program.clone(), None).await.unwrap();
+        let none = CancellationToken::new();
+
+        c.effort = "low".into();
+        let (r, reply, _) = turn(&e, &mut c, "Reply with exactly: orkivo ok", &none, |_| {}).await;
+        r.unwrap();
+        assert!(reply.text.contains("orkivo ok"), "{}", reply.text);
+        assert!(
+            reply.usage.is_some_and(|u| u.input > 0 && u.output > 0),
+            "{:?}",
+            reply.usage
+        );
+
+        let (r, _, events) = turn(
+            &e,
+            &mut c,
+            "Create denied.txt containing x with a shell command.",
+            &none,
+            |ev| {
+                if let ChatEvent::Permission { id, .. } = ev {
+                    answer_permission(id, false, None).unwrap();
+                }
+            },
+        )
+        .await;
+        r.unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, ChatEvent::Permission { .. }))
+        );
+        assert!(!dir.path().join("denied.txt").exists());
+
+        c.plan = true;
+        let (r, reply, _) = turn(&e, &mut c, "Create plan.txt containing hi.", &none, |ev| {
+            if let ChatEvent::Permission { id, .. } = ev {
+                answer_permission(id, true, None).unwrap();
+            }
+        })
+        .await;
+        r.unwrap();
+        assert!(!reply.text.trim().is_empty());
+        assert!(
+            !dir.path().join("plan.txt").exists(),
+            "Plan mode wrote a file"
+        );
+        c.plan = false;
+
+        let sleeping = || {
+            let out = std::process::Command::new("pgrep")
+                .args(["-f", "^sleep 300$"])
+                .output()
+                .unwrap();
+            !out.stdout.is_empty()
+        };
+        assert!(!sleeping(), "end other `sleep 300` processes first");
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let (r, _, _) = turn(
+            &e,
+            &mut c,
+            "Run the shell command `sleep 300` and wait for it.",
+            &cancel,
+            |ev| {
+                if let ChatEvent::Permission { id, .. } = ev {
+                    answer_permission(id, true, None).unwrap();
+                }
+                if let ChatEvent::Step { step } = ev
+                    && step.label.contains("sleep 300")
+                {
+                    let stop = stop.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        stop.cancel();
+                    });
+                }
+            },
+        )
+        .await;
+        assert_eq!(r.unwrap_err().to_string(), "Stopped.");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!sleeping(), "the command outlived Stop");
+        drop(e);
+
+        let e = Engine::start(program, None).await.unwrap();
+        let (r, reply, _) = turn(
+            &e,
+            &mut c,
+            "What exact text did you reply with first?",
+            &none,
+            |_| {},
+        )
+        .await;
+        r.unwrap();
+        assert!(
+            reply.text.contains("orkivo ok"),
+            "resume lost the thread: {}",
+            reply.text
+        );
+    }
+
+    #[test]
+    fn modes_map_to_t3_codes_turn_settings() {
+        assert_eq!(
+            mode_params(RuntimeMode::ApprovalRequired)["sandboxPolicy"]["type"],
+            "readOnly"
+        );
+        assert_eq!(
+            mode_params(RuntimeMode::AutoAcceptEdits)["sandboxPolicy"]["type"],
+            "workspaceWrite"
+        );
+        assert_eq!(
+            mode_params(RuntimeMode::Auto)["approvalsReviewer"],
+            "auto_review"
+        );
+        let full = mode_params(RuntimeMode::FullAccess);
+        assert_eq!(full["sandboxPolicy"]["type"], "dangerFullAccess");
+        assert_eq!(full["approvalPolicy"]["granular"]["mcp_elicitations"], true);
+    }
+}

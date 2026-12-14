@@ -72,7 +72,11 @@ export interface Account {
 export interface ChatStep { kind: "read" | "edit" | "search" | "web" | "command" | "tool"; label: string }
 /** Claude only: where the time before a reply's first output went. */
 export interface ChatWait { startMs: number; modelMs: number; mcp: string[]; retries: number; reason: string | null }
-export interface ChatMsg { role: "user" | "assistant"; text: string; steps: ChatStep[]; error: string | null; attachments?: string[]; wait?: ChatWait }
+/** How much a chat's agent may do without asking (ADR 0024); Codex chats follow it. */
+export type RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
+/** Tokens one reply used (Codex reports them). */
+export interface TokenUsage { input: number; cachedInput: number; output: number; reasoning: number }
+export interface ChatMsg { role: "user" | "assistant"; text: string; steps: ChatStep[]; error: string | null; attachments?: string[]; wait?: ChatWait; usage?: TokenUsage }
 export interface CliChat {
   id: string;
   provider: ProviderKind;
@@ -83,6 +87,12 @@ export interface CliChat {
   session: string | null;
   /** Claude replies skip the account's MCP servers. */
   mcpOff?: boolean;
+  /** Missing in chats saved before ADR 0024: "approval-required". */
+  runtimeMode?: RuntimeMode;
+  /** Reasoning effort; "" or missing = the model's default. */
+  effort?: string;
+  /** Codex plans and changes nothing until this is off. */
+  plan?: boolean;
   updatedAt: number;
   messages: ChatMsg[];
 }
@@ -207,6 +217,9 @@ export interface ModelInfo {
   displayName: string;
   description: string | null;
   isDefault: boolean;
+  /** Reasoning effort levels the model offers; empty when the CLI lists none. */
+  efforts: { id: string; description: string | null }[];
+  defaultEffort: string | null;
 }
 
 /** configDir selects the provider home, and model becomes --model when provided. */
@@ -498,6 +511,10 @@ export const api = {
   chatSetAccount: (id: string, provider: ProviderKind, accountId: string | null) =>
     invoke<CliChat>("chat_set_account", { id, provider, accountId }),
   chatSetModel: (id: string, model: string) => invoke<CliChat>("chat_set_model", { id, model }),
+  chatSetEffort: (id: string, effort: string) => invoke<CliChat>("chat_set_effort", { id, effort }),
+  chatSetPlan: (id: string, plan: boolean) => invoke<CliChat>("chat_set_plan", { id, plan }),
+  /** `confirm` must be true for "full-access", after the user confirmed it. */
+  chatSetMode: (id: string, mode: RuntimeMode, confirm = false) => invoke<CliChat>("chat_set_mode", { id, mode, confirm }),
   /** A system notification, only while Orkivo is not the active window; true when it was shown. */
   notifyAway: (title: string, body: string, target: string | null) =>
     invoke<boolean>("notify_away", { title, body, target }).catch(() => false),

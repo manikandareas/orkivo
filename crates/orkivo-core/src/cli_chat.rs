@@ -1,13 +1,12 @@
-//! Chats for non-developers through the provider CLI's documented non-interactive
-//! mode (`claude -p --output-format stream-json`, `codex exec --json`), with the chosen account's
-//! login and the conversation continued by the provider's own session id (ADR 0020). Codex runs once
-//! per message; a Claude process stays up between messages (`Process`) so its MCP servers do too.
-//!
-//! Claude runs with `--permission-mode acceptEdits` and Bash disabled: it can read and edit files
-//! in the chat folder, search the web and use the account's MCP servers, but not run commands.
-//! Codex runs with `--sandbox workspace-write`. Each chat is a JSON file in Orkivo's data folder.
+//! Chats for non-developers through the provider CLIs, with the chosen account's login and the
+//! conversation continued by the provider's own session or thread id (ADR 0020, ADR 0024).
+//! Claude runs `claude -p --output-format stream-json`, and its process stays up between messages
+//! (`Process`) so its MCP servers do too. Codex runs in `engine::codex` (`codex app-server`), with
+//! the chat's runtime mode. Each chat is a JSON file in Orkivo's data folder.
 
 use crate::chat_permission;
+use crate::engine::RuntimeMode;
+use crate::engine::codex;
 use crate::inventory::cli_command;
 use crate::plain_path;
 use crate::provider::ProviderKind;
@@ -26,7 +25,8 @@ use tokio::task::{JoinHandle, JoinSet};
 pub use tokio_util::sync::CancellationToken;
 
 static HELPER: OnceLock<String> = OnceLock::new();
-static PENDING: std::sync::LazyLock<
+/// Requests waiting for the user's answer in a chat, by request id.
+pub(crate) static PENDING: std::sync::LazyLock<
     Mutex<HashMap<String, oneshot::Sender<chat_permission::Reply>>>,
 > = std::sync::LazyLock::new(Default::default);
 
@@ -108,6 +108,15 @@ pub struct Chat {
     /// Claude only: skip the account's MCP servers, which delay a new process's first reply.
     #[serde(default)]
     pub mcp_off: bool,
+    /// How much the agent may do without asking (ADR 0024); Codex chats follow it.
+    #[serde(default)]
+    pub runtime_mode: RuntimeMode,
+    /// Reasoning effort for later replies, as the model lists it ("" = the model's default).
+    #[serde(default)]
+    pub effort: String,
+    /// Codex plans and changes nothing until this is turned off.
+    #[serde(default)]
+    pub plan: bool,
     /// Milliseconds since the Unix epoch.
     pub updated_at: u64,
     pub messages: Vec<Message>,
@@ -130,6 +139,21 @@ pub struct Message {
     /// Claude only: where the time before the first answer went.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<Wait>,
+    /// Tokens the reply used, where the provider reports them (Codex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
+}
+
+/// Tokens one reply used, summed over the model calls it made.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsage {
+    pub input: u64,
+    /// Part of `input` read from the provider's cache.
+    pub cached_input: u64,
+    pub output: u64,
+    /// Part of `output` spent on reasoning.
+    pub reasoning: u64,
 }
 
 /// The wait before a reply's first output.
@@ -341,6 +365,35 @@ pub fn set_memory(dir: &Path, id: &str, content: &str) -> Result<ProjectMemory> 
 pub fn set_model(dir: &Path, id: &str, model: &str) -> Result<Chat> {
     let mut chat = get(dir, id)?;
     chat.model = check_model(model.trim())?.to_owned();
+    // Each model lists its own effort levels.
+    chat.effort.clear();
+    save(dir, &chat)?;
+    Ok(chat)
+}
+
+/// Reasoning effort for later replies ("" = the model's default), one of the levels the model
+/// lists; the CLI refuses any other.
+pub fn set_effort(dir: &Path, id: &str, effort: &str) -> Result<Chat> {
+    let effort = effort.trim();
+    // One CLI argument (`--effort <level>`): never something that reads as a flag.
+    let ok = effort.len() <= 32
+        && !effort.starts_with('-')
+        && effort
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c));
+    if !ok {
+        return Err(Error::InvalidInput("invalid effort level".into()));
+    }
+    let mut chat = get(dir, id)?;
+    chat.effort = effort.to_owned();
+    save(dir, &chat)?;
+    Ok(chat)
+}
+
+/// Whether Codex only plans (changes nothing) in later replies.
+pub fn set_plan(dir: &Path, id: &str, plan: bool) -> Result<Chat> {
+    let mut chat = get(dir, id)?;
+    chat.plan = plan;
     save(dir, &chat)?;
     Ok(chat)
 }
@@ -349,6 +402,20 @@ pub fn set_model(dir: &Path, id: &str, model: &str) -> Result<Chat> {
 pub fn set_mcp_off(dir: &Path, id: &str, off: bool) -> Result<Chat> {
     let mut chat = get(dir, id)?;
     chat.mcp_off = off;
+    save(dir, &chat)?;
+    Ok(chat)
+}
+
+/// How much later replies may do without asking. Full access (no sandbox, no questions) needs
+/// `confirm`, which the app sends only after the user confirmed it for this chat.
+pub fn set_runtime_mode(dir: &Path, id: &str, mode: RuntimeMode, confirm: bool) -> Result<Chat> {
+    if mode == RuntimeMode::FullAccess && !confirm {
+        return Err(Error::InvalidInput(
+            "Confirm full access for this chat first.".into(),
+        ));
+    }
+    let mut chat = get(dir, id)?;
+    chat.runtime_mode = mode;
     save(dir, &chat)?;
     Ok(chat)
 }
@@ -367,6 +434,7 @@ pub fn set_target(
         if chat.provider != provider {
             chat.model.clear();
         }
+        chat.effort.clear();
         chat.provider = provider;
         chat.account_id = account_id;
         chat.session = None;
@@ -441,6 +509,9 @@ pub fn create(
         title: "New chat".into(),
         session: None,
         mcp_off: false,
+        runtime_mode: RuntimeMode::default(),
+        effort: String::new(),
+        plan: false,
         updated_at: now_ms(),
         messages: vec![],
     };
@@ -457,65 +528,52 @@ pub const CHART_HINT: &str = "Orkivo renders charts. Whenever you show numbers a
 /// `permission` is the approval helper's `--mcp-config`: with it every action, Bash included, is
 /// asked in the chat; without it Claude may edit files unasked and Bash is disabled.
 pub fn args(chat: &Chat, extra_dir: Option<&str>, permission: Option<&str>) -> Vec<String> {
-    let mut a: Vec<String> = match chat.provider {
-        ProviderKind::ClaudeCode => [
-            "-p",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-            "--append-system-prompt",
-            CHART_HINT,
-        ]
-        .map(str::to_owned)
-        .into_iter()
-        .chain(match permission {
-            Some(config) => vec![
-                "--permission-mode".into(),
-                "default".into(),
-                "--mcp-config".into(),
-                config.into(),
-                "--permission-prompt-tool".into(),
-                chat_permission::TOOL.into(),
-            ],
-            // Without the helper nobody could approve a command, so Bash stays off.
-            None => vec![
-                "--permission-mode".into(),
-                "acceptEdits".into(),
-                "--disallowedTools".into(),
-                "Bash".into(),
-            ],
-        })
-        .collect(),
-        ProviderKind::Codex => [
-            "exec",
-            "--json",
-            "--skip-git-repo-check",
-            "--sandbox",
-            "workspace-write",
-            "-C",
-            &chat.folder,
-        ]
-        .map(str::to_owned)
-        .to_vec(),
-    };
-    if chat.mcp_off && chat.provider == ProviderKind::ClaudeCode {
+    let mut a: Vec<String> = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--append-system-prompt",
+        CHART_HINT,
+    ]
+    .map(str::to_owned)
+    .into_iter()
+    .chain(match permission {
+        Some(config) => vec![
+            "--permission-mode".into(),
+            "default".into(),
+            "--mcp-config".into(),
+            config.into(),
+            "--permission-prompt-tool".into(),
+            chat_permission::TOOL.into(),
+        ],
+        // Without the helper nobody could approve a command, so Bash stays off.
+        None => vec![
+            "--permission-mode".into(),
+            "acceptEdits".into(),
+            "--disallowedTools".into(),
+            "Bash".into(),
+        ],
+    })
+    .collect();
+    if chat.mcp_off {
         // Keeps only `--mcp-config`, i.e. the approval helper.
         a.push("--strict-mcp-config".into());
     }
     if !chat.model.is_empty() {
         a.extend(["--model".into(), chat.model.clone()]);
     }
+    if !chat.effort.is_empty() {
+        a.extend(["--effort".into(), chat.effort.clone()]);
+    }
     if let Some(d) = extra_dir {
         a.extend(["--add-dir".into(), d.into()]);
     }
-    match (chat.provider, &chat.session) {
-        (ProviderKind::ClaudeCode, Some(s)) => a.extend(["--resume".into(), s.clone()]),
-        (ProviderKind::Codex, Some(s)) => a.extend(["resume".into(), s.clone(), "-".into()]),
-        (ProviderKind::Codex, None) => a.push("-".into()),
-        _ => {}
+    if let Some(s) = &chat.session {
+        a.extend(["--resume".into(), s.clone()]);
     }
     a
 }
@@ -670,67 +728,8 @@ fn parse_claude(v: &Value) -> Vec<Parsed> {
     }
 }
 
-fn parse_codex(v: &Value) -> Vec<Parsed> {
-    let str_at = |p: &str| v.pointer(p).and_then(Value::as_str);
-    match str_at("/type") {
-        Some("thread.started") => str_at("/thread_id")
-            .map(|s| vec![Parsed::Session(s.into())])
-            .unwrap_or_default(),
-        Some("item.completed") if str_at("/item/type") == Some("agent_message") => {
-            str_at("/item/text")
-                .map(|t| vec![Parsed::Text(format!("{t}\n\n"))])
-                .unwrap_or_default()
-        }
-        Some("item.started") => match str_at("/item/type") {
-            Some("command_execution") => vec![step(
-                "command",
-                format!("Ran {}", str_at("/item/command").unwrap_or_default()),
-            )],
-            Some("web_search") => vec![step(
-                "web",
-                format!(
-                    "Searched the web: {}",
-                    str_at("/item/query").unwrap_or_default()
-                ),
-            )],
-            Some("mcp_tool_call") => vec![step(
-                "tool",
-                format!(
-                    "Used {} ({})",
-                    str_at("/item/tool").unwrap_or_default(),
-                    str_at("/item/server").unwrap_or_default()
-                ),
-            )],
-            _ => vec![],
-        },
-        Some("item.completed") if str_at("/item/type") == Some("file_change") => v
-            .pointer("/item/changes")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|c| c.get("path").and_then(Value::as_str))
-            .map(|p| step("edit", format!("Edited {}", file_name(p))))
-            .collect(),
-        Some("turn.failed") => vec![Parsed::Failed(
-            str_at("/error/message")
-                .unwrap_or("The reply failed.")
-                .into(),
-        )],
-        Some("error") => vec![Parsed::Failed(
-            str_at("/message").unwrap_or("The reply failed.").into(),
-        )],
-        _ => vec![],
-    }
-}
-
-fn parse(kind: ProviderKind, line: &str) -> Vec<Parsed> {
-    let Ok(v) = serde_json::from_str::<Value>(line) else {
-        return vec![];
-    };
-    match kind {
-        ProviderKind::ClaudeCode => parse_claude(&v),
-        ProviderKind::Codex => parse_codex(&v),
-    }
+fn parse(line: &str) -> Vec<Parsed> {
+    serde_json::from_str::<Value>(line).map_or_else(|_| vec![], |v| parse_claude(&v))
 }
 
 fn title_from(text: &str) -> String {
@@ -864,9 +863,7 @@ impl Process {
         let (perm_tx, permissions) = mpsc::channel(8);
         let mut tasks = JoinSet::new();
         let mut permission = None;
-        if chat.provider == ProviderKind::ClaudeCode
-            && let Some(exe) = HELPER.get()
-        {
+        if let Some(exe) = HELPER.get() {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?.to_string();
             let token = uuid::Uuid::new_v4().to_string();
@@ -927,7 +924,7 @@ impl Process {
     fn is_ready(&mut self) -> bool {
         loop {
             match self.lines.try_recv() {
-                Ok(line) if parse(ProviderKind::ClaudeCode, &line).is_empty() => {}
+                Ok(line) if parse(&line).is_empty() => {}
                 Ok(_) | Err(mpsc::error::TryRecvError::Disconnected) => return false,
                 Err(mpsc::error::TryRecvError::Empty) => break,
             }
@@ -1051,16 +1048,10 @@ pub fn close_idle(id: Option<&str>) {
     }
 }
 
-/// One message as the CLI reads it on stdin: a JSON line for Claude, plain text for Codex.
-fn input(provider: ProviderKind, text: &str) -> String {
-    match provider {
-        ProviderKind::ClaudeCode => {
-            let message =
-                serde_json::json!({"type": "user", "message": {"role": "user", "content": text}});
-            format!("{message}\n")
-        }
-        ProviderKind::Codex => text.to_owned(),
-    }
+/// One message as Claude reads it on stdin: a JSON line.
+fn input(text: &str) -> String {
+    let message = serde_json::json!({"type": "user", "message": {"role": "user", "content": text}});
+    format!("{message}\n")
 }
 
 /// Claude's last line for a message; the process then waits for the next one.
@@ -1080,13 +1071,14 @@ async fn run(
     reply: &mut Message,
     emit: &mut impl FnMut(ChatEvent),
 ) -> Result<()> {
-    let claude = chat.provider == ProviderKind::ClaudeCode;
-    let started = Instant::now();
-    if claude {
-        emit(ChatEvent::Waiting {
-            text: Some("Starting Claude Code".into()),
-        });
+    if chat.provider == ProviderKind::Codex {
+        let engine = codex::engine(store, home).await?;
+        return engine.turn(chat, text, cancel, reply, emit).await;
     }
+    let started = Instant::now();
+    emit(ChatEvent::Waiting {
+        text: Some("Starting Claude Code".into()),
+    });
     let cmd = cli_command(store, chat.provider, home).await?;
     let key = context_key(Path::new(cmd.as_std().get_program()), chat, home, extra_dir);
     let mut process = match take_idle(chat, key) {
@@ -1094,13 +1086,13 @@ async fn run(
         None => Process::start(cmd, chat, extra_dir, key).await?,
     };
     let mut stdin = process.stdin.take().expect("piped stdin");
-    let prompt = input(chat.provider, text);
+    let prompt = input(text);
     // Written concurrently so a CLI that streams before reading all input cannot deadlock.
     let writer = tokio::spawn(async move {
         let _ = stdin.write_all(prompt.as_bytes()).await;
         let _ = stdin.flush().await;
-        // Codex starts when its input ends; Claude's stays open for the next message.
-        claude.then_some(stdin)
+        // Stays open: the process waits for the chat's next message.
+        Some(stdin)
     });
     let (mut failed, mut final_text) = (None, None);
     let mut limits = Vec::new();
@@ -1112,7 +1104,7 @@ async fn run(
             tokio::select! {
                 line = process.lines.recv() => {
                     let Some(line) = line else { break };
-                    for p in parse(chat.provider, &line) {
+                    for p in parse(&line) {
                         if matches!(p, Parsed::Text(_) | Parsed::Step(_) | Parsed::Final(_) | Parsed::Failed(_))
                             && !answered
                             && let Some(w) = &mut reply.wait
@@ -1159,7 +1151,7 @@ async fn run(
                             _ => {}
                         }
                     }
-                    if claude && ends_turn(&line) {
+                    if ends_turn(&line) {
                         return Ok(None);
                     }
                 }
@@ -1235,8 +1227,8 @@ async fn run(
     if let Some(why) = failed {
         return Err(Error::Io(why.chars().take(2000).collect()));
     }
-    // Claude always ends a reply with a result, so its exit without one is a failure too.
-    if (claude || !status.success()) && reply.text.trim().is_empty() {
+    // Claude always ends a reply with a result, so its exit without one is a failure.
+    if reply.text.trim().is_empty() {
         let stderr = process.errors.await.unwrap_or_default();
         let why: String = stderr
             .trim()
@@ -1346,6 +1338,9 @@ mod tests {
             title: "t".into(),
             session: session.map(Into::into),
             mcp_off: false,
+            runtime_mode: RuntimeMode::default(),
+            effort: String::new(),
+            plan: false,
             updated_at: 0,
             messages: vec![],
         }
@@ -1370,25 +1365,56 @@ mod tests {
     }
 
     #[test]
-    fn mcp_off_is_saved_and_only_changes_claude() {
+    fn mcp_off_and_runtime_mode_are_saved() {
         let dir = tempfile::tempdir().unwrap();
         let strict = |c: &Chat| args(c, None, Some("{}")).contains(&"--strict-mcp-config".into());
-        for (provider, expected) in [
-            (ProviderKind::ClaudeCode, true),
-            (ProviderKind::Codex, false),
-        ] {
-            let c = chat(provider, None, "");
-            assert!(!strict(&c));
-            save(dir.path(), &c).unwrap();
-            set_mcp_off(dir.path(), &c.id, true).unwrap();
-            let off = get(dir.path(), &c.id).unwrap();
-            assert!(off.mcp_off);
-            assert_eq!(strict(&off), expected);
-        }
-        // Chats saved before this setting keep their servers.
+        let c = chat(ProviderKind::ClaudeCode, None, "");
+        assert!(!strict(&c));
+        save(dir.path(), &c).unwrap();
+        set_mcp_off(dir.path(), &c.id, true).unwrap();
+        let off = get(dir.path(), &c.id).unwrap();
+        assert!(off.mcp_off);
+        assert!(strict(&off));
+
+        let auto = set_runtime_mode(dir.path(), &c.id, RuntimeMode::Auto, false).unwrap();
+        assert_eq!(
+            get(dir.path(), &c.id).unwrap().runtime_mode,
+            RuntimeMode::Auto
+        );
+        assert_eq!(auto.runtime_mode, RuntimeMode::Auto);
+        let refused = set_runtime_mode(dir.path(), &c.id, RuntimeMode::FullAccess, false);
+        assert_eq!(refused.unwrap_err().code(), "INVALID_INPUT");
+        let full = set_runtime_mode(dir.path(), &c.id, RuntimeMode::FullAccess, true).unwrap();
+        assert_eq!(full.runtime_mode, RuntimeMode::FullAccess);
+        assert_eq!(
+            serde_json::to_value(&full).unwrap()["runtimeMode"],
+            "full-access"
+        );
+
+        // Effort: one of the model's levels; another model clears it.
+        let high = set_effort(dir.path(), &c.id, "high").unwrap();
+        assert_eq!(high.effort, "high");
+        assert!(
+            args(&high, None, None)
+                .windows(2)
+                .any(|w| w == ["--effort", "high"])
+        );
+        assert!(set_effort(dir.path(), &c.id, "--max").is_err());
+        assert!(
+            set_model(dir.path(), &c.id, "sonnet")
+                .unwrap()
+                .effort
+                .is_empty()
+        );
+        assert!(set_plan(dir.path(), &c.id, true).unwrap().plan);
+
+        // Chats saved before these settings keep their servers and ask first.
         let mut old = serde_json::to_value(chat(ProviderKind::ClaudeCode, None, "")).unwrap();
         old.as_object_mut().unwrap().remove("mcpOff");
-        assert!(!serde_json::from_value::<Chat>(old).unwrap().mcp_off);
+        old.as_object_mut().unwrap().remove("runtimeMode");
+        let old = serde_json::from_value::<Chat>(old).unwrap();
+        assert!(!old.mcp_off);
+        assert_eq!(old.runtime_mode, RuntimeMode::ApprovalRequired);
     }
 
     #[test]
@@ -1415,18 +1441,12 @@ mod tests {
             "s1".into()
         ]));
         let first = args(
-            &chat(ProviderKind::Codex, None, ""),
+            &chat(ProviderKind::ClaudeCode, None, ""),
             Some("/data/att"),
             None,
         );
         assert!(first.windows(2).any(|w| w == ["--add-dir", "/data/att"]));
-        assert!(
-            first
-                .windows(2)
-                .any(|w| w == ["--sandbox", "workspace-write"])
-        );
-        assert_eq!(first.last().unwrap(), "-");
-        let next = args(&chat(ProviderKind::Codex, Some("t1"), ""), None, None);
+        assert!(!first.iter().any(|a| a == "--resume"));
         let asks = args(&chat(ProviderKind::ClaudeCode, None, ""), None, Some("{}"));
         assert!(
             asks.windows(2)
@@ -1443,14 +1463,13 @@ mod tests {
         );
         // A `.cmd` CLI on Windows rejects arguments with line breaks.
         assert!(asks.iter().all(|a| !a.contains(['\n', '\r'])));
-        assert!(next.ends_with(&["resume".into(), "t1".into(), "-".into()]));
         assert!(check_model("--dangerous").is_err());
         assert!(check_model("claude-opus-5-5[1m]").is_ok());
     }
 
     #[test]
     fn claude_reports_unconnected_mcp_servers_and_retries() {
-        let claude = |l: &str| parse(ProviderKind::ClaudeCode, l);
+        let claude = |l: &str| parse(l);
         assert_eq!(
             claude(
                 r#"{"type":"system","subtype":"init","session_id":"s1","mcp_servers":[{"name":"ok","status":"connected"},{"name":"slow","status":"pending"},{"name":"bad","status":"failed"}]}"#
@@ -1486,10 +1505,7 @@ mod tests {
             r#"{"type":"result","subtype":"error_max_turns","is_error":true,"errors":["too many turns"],"session_id":"s1"}"#,
             "not json",
         ];
-        let got: Vec<Parsed> = lines
-            .iter()
-            .flat_map(|l| parse(ProviderKind::ClaudeCode, l))
-            .collect();
+        let got: Vec<Parsed> = lines.iter().flat_map(|l| parse(l)).collect();
         assert_eq!(
             got,
             vec![
@@ -1514,37 +1530,6 @@ mod tests {
                 Parsed::Final("hello".into()),
                 Parsed::Session("s1".into()),
                 Parsed::Failed("too many turns".into()),
-            ]
-        );
-    }
-
-    #[test]
-    fn codex_json_is_parsed() {
-        let lines = [
-            r#"{"type":"thread.started","thread_id":"t1"}"#,
-            r#"{"type":"item.started","item":{"id":"i1","type":"command_execution","command":"cat notes.txt","status":"in_progress"}}"#,
-            r#"{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"120"}}"#,
-            r#"{"type":"item.completed","item":{"id":"i3","type":"file_change","changes":[{"path":"/x/a.md","kind":"update"}]}}"#,
-            r#"{"type":"turn.failed","error":{"message":"usage limit"}}"#,
-        ];
-        let got: Vec<Parsed> = lines
-            .iter()
-            .flat_map(|l| parse(ProviderKind::Codex, l))
-            .collect();
-        assert_eq!(
-            got,
-            vec![
-                Parsed::Session("t1".into()),
-                Parsed::Step(Step {
-                    kind: "command".into(),
-                    label: "Ran cat notes.txt".into()
-                }),
-                Parsed::Text("120\n\n".into()),
-                Parsed::Step(Step {
-                    kind: "edit".into(),
-                    label: "Edited a.md".into()
-                }),
-                Parsed::Failed("usage limit".into()),
             ]
         );
     }

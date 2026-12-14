@@ -1,0 +1,18 @@
+{"type": "transcript_start", "provider": "codex", "protocol": "codex.app-server", "version": "0.177.4", "scenario": "approvals", "note": "Hand-written from frames seen with codex-cli 0.177.4 on 2026-12-14; ids and paths replaced."}
+{"type": "expect_outbound", "frame": {"id": 1, "method": "thread/start", "params": {"cwd": "/data/chat"}}}
+{"type": "emit_inbound", "frame": {"id": 1, "result": {"thread": {"id": "t1"}, "model": "gpt-6.3-astra", "modelProvider": "openai"}}}
+{"type": "expect_outbound", "frame": {"id": 2, "method": "turn/start", "params": {"approvalPolicy": "untrusted", "approvalsReviewer": "user", "sandboxPolicy": {"type": "readOnly"}, "threadId": "t1", "input": [{"type": "text", "text": "Tidy up"}], "cwd": "/data/chat", "summary": "auto", "collaborationMode": {"mode": "default", "settings": {"model": "gpt-6.3-astra"}}}}}
+{"type": "emit_inbound", "frame": {"id": 2, "result": {"turn": {"id": "u1", "status": "inProgress"}}}}
+{"type": "emit_inbound", "frame": {"id": 0, "method": "item/commandExecution/requestApproval", "params": {"threadId": "t1", "turnId": "u1", "itemId": "c1", "command": "/bin/zsh -lc \"rm notes.txt\"", "reason": "Clean up", "cwd": "/data/chat", "startedAtMs": 0}}}
+{"type": "expect_outbound", "frame": {"id": 0, "result": {"decision": "decline"}}}
+{"type": "emit_inbound", "frame": {"id": 1, "method": "item/tool/requestUserInput", "params": {"threadId": "t1", "turnId": "u1", "itemId": "q1", "isBlocking": true, "questions": [{"id": "color", "header": "Color", "question": "Which color?", "isOther": false, "isSecret": false, "options": [{"label": "Blue", "description": "Calm"}, {"label": "Red", "description": "Bold"}]}]}}}
+{"type": "expect_outbound", "frame": {"id": 1, "result": {"answers": {"color": {"answers": ["Blue"]}}}}}
+{"type": "emit_inbound", "frame": {"method": "item/started", "params": {"threadId": "t1", "item": {"type": "fileChange", "id": "f1", "changes": [{"path": "/data/chat/a.md", "kind": "update"}], "status": "inProgress"}}}}
+{"type": "emit_inbound", "frame": {"id": 2, "method": "item/fileChange/requestApproval", "params": {"threadId": "t1", "turnId": "u1", "itemId": "f1", "reason": null, "startedAtMs": 0}}}
+{"type": "expect_outbound", "frame": {"id": 2, "result": {"decision": "accept"}}}
+{"type": "emit_inbound", "frame": {"id": 3, "method": "mcpServer/elicitation/request", "params": {"threadId": "t1", "serverName": "db", "message": "Password?"}}}
+{"type": "expect_outbound", "frame": {"id": 3, "result": {"action": "decline"}}}
+{"type": "emit_inbound", "frame": {"id": 4, "method": "item/commandExecution/requestApproval", "params": {"threadId": "other", "turnId": "u9", "itemId": "c9", "command": "rm -rf /", "startedAtMs": 0}}}
+{"type": "expect_outbound", "frame": {"id": 4, "result": {"decision": "decline"}}}
+{"type": "emit_inbound", "frame": {"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u1", "status": "completed", "error": null, "items": []}}}}
+{"type": "runtime_exit"}

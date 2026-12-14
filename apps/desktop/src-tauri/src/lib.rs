@@ -1500,6 +1500,56 @@ fn chat_set_mcp_off<Rt: tauri::Runtime>(
     Ok(cli_chat::set_mcp_off(&chats_dir(&app)?, &id, off)?)
 }
 
+/// Reasoning effort for the chat's next replies ("" = the model's default); refused while a
+/// reply is running.
+#[tauri::command]
+fn chat_set_effort<Rt: tauri::Runtime>(
+    app: tauri::AppHandle<Rt>,
+    runs: State<'_, ChatRuns>,
+    id: String,
+    effort: String,
+) -> R<cli_chat::Chat> {
+    if runs.0.lock().unwrap().contains_key(&id) {
+        return Err(orkivo_core::Error::Conflict("Wait for the reply to finish.".into()).into());
+    }
+    Ok(cli_chat::set_effort(&chats_dir(&app)?, &id, &effort)?)
+}
+
+/// Whether Codex only plans in the chat's next replies; refused while a reply is running.
+#[tauri::command]
+fn chat_set_plan<Rt: tauri::Runtime>(
+    app: tauri::AppHandle<Rt>,
+    runs: State<'_, ChatRuns>,
+    id: String,
+    plan: bool,
+) -> R<cli_chat::Chat> {
+    if runs.0.lock().unwrap().contains_key(&id) {
+        return Err(orkivo_core::Error::Conflict("Wait for the reply to finish.".into()).into());
+    }
+    Ok(cli_chat::set_plan(&chats_dir(&app)?, &id, plan)?)
+}
+
+/// How much the chat's next replies may do without asking (ADR 0024). Full access needs
+/// `confirm`, sent only after the user confirmed it; refused while a reply is running.
+#[tauri::command]
+fn chat_set_mode<Rt: tauri::Runtime>(
+    app: tauri::AppHandle<Rt>,
+    runs: State<'_, ChatRuns>,
+    id: String,
+    mode: orkivo_core::engine::RuntimeMode,
+    confirm: bool,
+) -> R<cli_chat::Chat> {
+    if runs.0.lock().unwrap().contains_key(&id) {
+        return Err(orkivo_core::Error::Conflict("Wait for the reply to finish.".into()).into());
+    }
+    Ok(cli_chat::set_runtime_mode(
+        &chats_dir(&app)?,
+        &id,
+        mode,
+        confirm,
+    )?)
+}
+
 /// Moves the chat to another account or provider (a new session there, see `set_target`).
 #[tauri::command]
 async fn chat_set_account<Rt: tauri::Runtime>(
@@ -2218,6 +2268,9 @@ fn with_commands<Rt: tauri::Runtime>(builder: tauri::Builder<Rt>) -> tauri::Buil
         chat_file_preview,
         chat_set_model,
         chat_set_mcp_off,
+        chat_set_mode,
+        chat_set_effort,
+        chat_set_plan,
         chat_set_account,
         chat_memory_get,
         chat_memory_set,
@@ -2374,6 +2427,7 @@ pub fn run() {
             {
                 use orkivo_core::engine::wire::registry;
                 let path = registry::path(&dir);
+                registry::configure(path.clone());
                 std::thread::spawn(move || registry::sweep(&path));
             }
             // One-time removal of the API key saved by the removed API-key chat (ADR 0020).
@@ -2405,6 +2459,7 @@ pub fn run() {
             {
                 runs.cancel_all();
                 cli_chat::close_idle(None);
+                orkivo_core::engine::codex::close_all();
             }
             if let tauri::RunEvent::Exit = event
                 && let Some(runs) = app.try_state::<SetupRuns>()

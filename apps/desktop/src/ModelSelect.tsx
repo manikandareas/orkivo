@@ -137,12 +137,15 @@ function Row({ value, label, description, hint, icon, disabled, closeOnClick }: 
  * The composer's one chip for who answers and with which model: accounts on top,
  * that account's models under them, and the list's status pinned at the bottom.
  */
-export function ModelPicker({ targets, target, model, onTarget, onModel, accountsDisabled, switchNote, className }: {
+export function ModelPicker({ targets, target, model, onTarget, onModel, effort = "", onEffort, accountsDisabled, switchNote, className }: {
   targets: { target: ModelTarget; label: string }[];
   target: ModelTarget;
   model: string;
   onTarget: (target: ModelTarget) => void;
   onModel: (model: string) => void;
+  /** Reasoning effort ("" = the model's default); the Effort group shows only with `onEffort`. */
+  effort?: string;
+  onEffort?: (effort: string) => void;
   /** E.g. while a reply is running. */
   accountsDisabled?: boolean;
   /** Shown under the accounts: what switching does here. */
@@ -154,15 +157,18 @@ export function ModelPicker({ targets, target, model, onTarget, onModel, account
   const accountLabel = targets.find((t) => keyOf(t.target) === keyOf(target))?.label ?? keyOf(target);
   const modelLabel = models.find((m) => m.id === model)?.displayName ?? (model || "Default model");
   const known = !model || models.some((m) => m.id === model);
+  const current = model ? models.find((m) => m.id === model) : models.find((m) => m.isDefault);
+  const efforts = onEffort ? current?.efforts ?? [] : [];
 
   return (
     <Menu.Root>
-      <Menu.Trigger aria-label={`Model and account: ${accountLabel}, ${modelLabel}`}
+      <Menu.Trigger aria-label={`Model and account: ${accountLabel}, ${modelLabel}${effort ? `, ${effort} effort` : ""}`}
         className={cn("flex h-8 min-w-0 max-w-72 items-center gap-1.5 rounded-full border bg-background px-3 text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring data-[popup-open]:text-foreground", className)}>
         <ProviderIcon provider={target.provider} className="size-3.5 shrink-0" />
         <span className="min-w-0 truncate">{accountLabel}</span>
         <span aria-hidden className="opacity-50">·</span>
         <span className="min-w-0 truncate text-foreground">{modelLabel}</span>
+        {effort && <span className="shrink-0">{effort}</span>}
         <ChevronDown aria-hidden className="size-3.5 shrink-0 opacity-60" />
       </Menu.Trigger>
       <Menu.Portal>
@@ -194,6 +200,16 @@ export function ModelPicker({ targets, target, model, onTarget, onModel, account
                   <span className="text-muted-foreground">Refresh model list</span>
                 </Menu.Item>
               </Menu.Group>
+              {efforts.length > 0 && <>
+                <Menu.Separator className="mx-1 my-1 h-px bg-border" />
+                <Menu.Group>
+                  <Menu.GroupLabel className={groupLabel}>Effort</Menu.GroupLabel>
+                  <Menu.RadioGroup value={effort} onValueChange={(next: string) => { if (next !== effort) onEffort?.(next); }}>
+                    <Row value="" label="Default effort" hint={current?.defaultEffort ?? undefined} closeOnClick />
+                    {efforts.map((e) => <Row key={e.id} value={e.id} label={e.id} description={e.description} closeOnClick />)}
+                  </Menu.RadioGroup>
+                </Menu.Group>
+              </>}
             </div>
             {(list.error || !list.models) && (
               <div className="grid gap-2 border-t p-2 text-xs text-muted-foreground">

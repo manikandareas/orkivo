@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { documentDir } from "@tauri-apps/api/path";
-import { ArrowUp, BookOpen, Check, FileText, FolderOpen, Globe, Paperclip, PencilLine, Plug, Plus, Search, Square, SquareTerminal, Trash2, X } from "lucide-react";
+import { ArrowUp, BookOpen, Check, FileText, FolderOpen, Globe, ListChecks, Paperclip, PencilLine, Plug, Plus, Search, Square, SquareTerminal, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog, Dialog, DialogContent, type ConfirmRequest } from "@/components/ui/dialog";
 import { ConfirmAgain, ModelPicker } from "@/ModelSelect";
 import { FilePreview, Markdown } from "@/Markdown";
-import { api, type AgentQuestion, errorMessage, PROVIDERS, type Account, type ChatMsg, type ChatStep, type ChatWait, type CliChat, type CliChatSummary, needsReconfirm, type ProviderKind } from "@/ipc";
+import { api, type AgentQuestion, errorMessage, PROVIDERS, type Account, type ChatMsg, type ChatStep, type ChatWait, type CliChat, type CliChatSummary, needsReconfirm, type ProviderKind, type RuntimeMode } from "@/ipc";
 
 const OPEN_KEY = "orkivo.chats.open";
 const MCP_OFF_KEY = "orkivo.chats.mcpOff";
@@ -221,12 +221,52 @@ function Home({ initialFolder, visible, targets, recent, label, onOpen, onStart,
 }
 
 /** Claude starts the account's MCP servers before a chat's first reply; turning them off makes it start sooner. */
+function PlanToggle({ plan, disabled, onChange }: { plan: boolean; disabled?: boolean; onChange: (plan: boolean) => void }) {
+  return (
+    <button type="button" aria-pressed={plan} disabled={disabled} className={`${pill} disabled:opacity-50 ${plan ? "border-primary text-foreground" : ""}`} onClick={() => onChange(!plan)}
+      title={plan ? "Plan is on: Codex plans and changes nothing. Turn it off to carry the plan out" : "Turn on to have Codex plan first, without changing anything"}>
+      <ListChecks aria-hidden className="mr-1 inline size-3.5" />Plan
+    </button>
+  );
+}
+
 function McpToggle({ off, disabled, onChange }: { off: boolean; disabled?: boolean; onChange: (off: boolean) => void }) {
   return (
     <button type="button" disabled={disabled} className={`${pill} disabled:opacity-50`} onClick={() => onChange(!off)}
       title={off ? "MCP servers are off: the first reply starts sooner, but the AI cannot use tools such as Databases" : "MCP servers start before the first reply. Turn them off for a faster start when you don't need tools such as Databases"}>
       <Plug aria-hidden className="mr-1 inline size-3.5" />{off ? "MCP off" : "MCP on"}
     </button>
+  );
+}
+
+const MODES: { mode: RuntimeMode; label: string; title: string }[] = [
+  { mode: "approval-required", label: "Ask first", title: "Asks before running commands or editing files" },
+  { mode: "auto-accept-edits", label: "Accept edits", title: "Edits files in the chat folder without asking; asks for anything else" },
+  { mode: "auto", label: "Auto", title: "Codex's own reviewer decides what needs your OK" },
+  { mode: "full-access", label: "Full access", title: "No sandbox and no questions: the AI can change anything your account can" },
+];
+
+/** How much the AI may do without asking; Full access asks for confirmation first. */
+function ModeSelect({ mode, disabled, onChange }: { mode: RuntimeMode; disabled?: boolean; onChange: (mode: RuntimeMode, confirmed: boolean) => void }) {
+  const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
+  const current = MODES.find((m) => m.mode === mode) ?? MODES[0];
+  return (
+    <>
+      <select aria-label="Permissions" title={current.title} disabled={disabled} value={mode} className={`${pill} disabled:opacity-50`}
+        onChange={(e) => {
+          const next = e.target.value as RuntimeMode;
+          if (next !== "full-access") { onChange(next, false); return; }
+          setConfirm({
+            title: "Give this chat full access?",
+            description: "The AI runs commands and changes files anywhere your account can, without a sandbox and without asking. Use it only for work you trust.",
+            action: "Give full access",
+            run: () => onChange(next, true),
+          });
+        }}>
+        {MODES.map((m) => <option key={m.mode} value={m.mode}>{m.label}</option>)}
+      </select>
+      <ConfirmDialog request={confirm} onCancel={() => setConfirm(null)} />
+    </>
   );
 }
 
@@ -430,8 +470,13 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
             targets={targets.some((t) => targetKey(t.target) === targetKey(chat)) ? targets : [{ target: chat, label: label(chat) }, ...targets]}
             switchNote="Switching starts a new conversation with that account; the AI gets a recap of this chat."
             onTarget={(t) => void api.chatSetAccount(id, t.provider, t.accountId).then(setChat, (err) => setError(errorMessage(err)))}
-            onModel={(m) => void api.chatSetModel(id, m).then(setChat, (e) => setError(errorMessage(e)))} />}
+            onModel={(m) => void api.chatSetModel(id, m).then(setChat, (e) => setError(errorMessage(e)))}
+            effort={chat.effort ?? ""} onEffort={(e) => void api.chatSetEffort(id, e).then(setChat, (err) => setError(errorMessage(err)))} />}
           footer={<><ProjectMemory chatId={id} provider={chat.provider} />
+            {chat.provider === "codex" && <PlanToggle plan={!!chat.plan} disabled={!!pending}
+              onChange={(plan) => void api.chatSetPlan(id, plan).then(setChat, (e) => setError(errorMessage(e)))} />}
+            {chat.provider === "codex" && <ModeSelect mode={chat.runtimeMode ?? "approval-required"} disabled={!!pending}
+              onChange={(mode, confirmed) => void api.chatSetMode(id, mode, confirmed).then(setChat, (e) => setError(errorMessage(e)))} />}
             {chat.provider === "claudeCode" && <McpToggle off={!!chat.mcpOff} disabled={!!pending}
               onChange={(off) => void api.chatSetMcpOff(id, off).then(setChat, (e) => setError(errorMessage(e)))} />}
             <span className="truncate text-xs text-muted-foreground" title={chat.folder}><FolderOpen aria-hidden className="inline size-3" /> {baseName(chat.folder)}</span></>} />
@@ -479,6 +524,9 @@ function Bubble({ message, waiting, streaming = false, asks = [], onAnswer }: {
       {message.text && <div><Markdown text={message.text} /></div>}
       {streaming && asks.every((a) => a.answer !== undefined) && <Working label={waiting} />}
       {message.wait && <SlowReply wait={message.wait} />}
+      {message.usage && <p className="text-xs text-muted-foreground" title={`${message.usage.reasoning.toLocaleString()} of the output tokens were reasoning`}>
+        {message.usage.input.toLocaleString()} tokens in{message.usage.cachedInput > 0 && ` (${message.usage.cachedInput.toLocaleString()} cached)`} · {message.usage.output.toLocaleString()} out
+      </p>}
       {message.error && <p role="alert" className="text-sm text-destructive">{message.error}</p>}
     </article>
   );

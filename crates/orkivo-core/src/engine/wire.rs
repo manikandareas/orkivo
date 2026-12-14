@@ -538,6 +538,17 @@ pub mod registry {
         app_data.join("engine-sessions.json")
     }
 
+    static CONFIGURED: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+    /// Set once at app start; engines started afterwards record themselves there.
+    pub fn configure(path: std::path::PathBuf) {
+        let _ = CONFIGURED.set(path);
+    }
+
+    pub fn configured() -> Option<std::path::PathBuf> {
+        CONFIGURED.get().cloned()
+    }
+
     fn read(path: &Path) -> Vec<Value> {
         std::fs::read(path)
             .ok()
@@ -706,7 +717,7 @@ mod tests {
         );
     }
 
-    // G0: a stopped engine leaves nothing running, whatever group or session its tools use.
+    // A stopped engine leaves nothing running, whatever group or session its tools use.
     #[cfg(unix)]
     #[tokio::test]
     async fn shutdown_ends_tools_in_their_own_group_or_session() {
@@ -734,7 +745,7 @@ mod tests {
         }
     }
 
-    // G0, crash: Orkivo dies, so no Drop runs and the engine is gone; its tools live on, and the
+    // Crash: Orkivo dies, so no Drop runs and the engine is gone; its tools live on, and the
     // next start's sweep ends them from the registry.
     #[cfg(unix)]
     #[tokio::test]

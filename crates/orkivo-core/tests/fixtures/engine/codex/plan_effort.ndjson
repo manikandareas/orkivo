@@ -1,0 +1,14 @@
+{"type": "transcript_start", "provider": "codex", "protocol": "codex.app-server", "version": "0.177.4", "scenario": "plan_effort", "note": "Hand-written from frames seen with codex-cli 0.177.4 on 2026-12-14; ids and paths replaced."}
+{"type": "expect_outbound", "frame": {"id": 1, "method": "thread/start", "params": {"cwd": "/data/chat"}}}
+{"type": "emit_inbound", "frame": {"id": 1, "result": {"thread": {"id": "t1"}, "model": "gpt-6.3-astra", "modelProvider": "openai"}}}
+{"type": "expect_outbound", "frame": {"id": 2, "method": "turn/start", "params": {"approvalPolicy": "untrusted", "approvalsReviewer": "user", "sandboxPolicy": {"type": "readOnly"}, "threadId": "t1", "input": [{"type": "text", "text": "Plan the notes summary"}], "cwd": "/data/chat", "summary": "auto", "effort": "high", "collaborationMode": {"mode": "plan", "settings": {"model": "gpt-6.3-astra", "reasoning_effort": "high"}}}}}
+{"type": "emit_inbound", "frame": {"id": 2, "result": {"turn": {"id": "u1", "status": "inProgress"}}}}
+{"type": "emit_inbound", "frame": {"method": "item/started", "params": {"threadId": "t1", "item": {"type": "agentMessage", "id": "m1", "text": ""}}}}
+{"type": "emit_inbound", "frame": {"method": "item/agentMessage/delta", "params": {"threadId": "t1", "itemId": "m1", "delta": "Here is the plan."}}}
+{"type": "emit_inbound", "frame": {"method": "item/started", "params": {"threadId": "t1", "item": {"type": "plan", "id": "p1", "text": ""}}}}
+{"type": "emit_inbound", "frame": {"method": "item/plan/delta", "params": {"threadId": "t1", "turnId": "u1", "itemId": "p1", "delta": "1. Read notes\n2. Write sum.md"}}}
+{"type": "emit_inbound", "frame": {"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u1", "status": "completed", "error": null, "items": []}}}}
+{"type": "expect_outbound", "frame": {"id": 3, "method": "turn/start", "params": {"approvalPolicy": "untrusted", "approvalsReviewer": "user", "sandboxPolicy": {"type": "readOnly"}, "threadId": "t1", "input": [{"type": "text", "text": "Do it"}], "cwd": "/data/chat", "summary": "auto", "effort": "high", "collaborationMode": {"mode": "default", "settings": {"model": "gpt-6.3-astra", "reasoning_effort": "high"}}}}}
+{"type": "emit_inbound", "frame": {"id": 3, "result": {"turn": {"id": "u2", "status": "inProgress"}}}}
+{"type": "emit_inbound", "frame": {"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u2", "status": "completed", "error": null, "items": []}}}}
+{"type": "runtime_exit"}

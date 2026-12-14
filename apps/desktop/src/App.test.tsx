@@ -333,6 +333,12 @@ beforeEach(() => {
         return { id: "c1", provider: (args as { provider: string }).provider, accountId: (args as { accountId: string | null }).accountId, model: "", folder: "/home/u/skills/tidy", title: "What is the budget?", session: null, updatedAt: 4, messages: [] };
       case "chat_set_model":
         return { id: "c1", provider: "claudeCode", accountId: null, model: (args as { model: string }).model, folder: "/data/chats/files/c1", title: "What is the budget?", session: "s1", updatedAt: 3, messages: [] };
+      case "chat_set_effort":
+        return { id: "c1", provider: "codex", accountId: null, model: "", effort: (args as { effort: string }).effort, folder: "/home/u/skills/tidy", title: "What is the budget?", session: null, updatedAt: 5, messages: [] };
+      case "chat_set_plan":
+        return { id: "c1", provider: "codex", accountId: null, model: "", plan: (args as { plan: boolean }).plan, folder: "/home/u/skills/tidy", title: "What is the budget?", session: null, updatedAt: 5, messages: [] };
+      case "chat_set_mode":
+        return { id: "c1", provider: "codex", accountId: null, model: "", runtimeMode: (args as { mode: string }).mode, folder: "/home/u/skills/tidy", title: "What is the budget?", session: null, updatedAt: 5, messages: [] };
       case "chat_set_mcp_off":
         return { id: "c1", provider: "claudeCode", accountId: null, model: "", mcpOff: (args as { off: boolean }).off, folder: "/data/chats/files/c1", title: "What is the budget?", session: "s1", updatedAt: 3, messages: [] };
       case "open_link":
@@ -365,7 +371,7 @@ beforeEach(() => {
         onEvent.onmessage({ kind: "step", step: { kind: "read", label: "Read notes.txt" } });
         onEvent.onmessage({ kind: "text", text: "The **budget** is 120." });
         return { id: "c1", provider: "claudeCode", accountId: null, model: "", folder: "/data/chats/files/c1", title: text, session: "s1", updatedAt: 2,
-          messages: [{ role: "user", text, steps: [], error: null }, { role: "assistant", text: "The **budget** is `120`.", steps: [{ kind: "read", label: "Read notes.txt" }], error: null }] };
+          messages: [{ role: "user", text, steps: [], error: null }, { role: "assistant", text: "The **budget** is `120`.", steps: [{ kind: "read", label: "Read notes.txt" }], error: null, usage: { input: 12000, cachedInput: 10000, output: 86, reasoning: 0 } }] };
       }
       case "mcp_installed":
         return [
@@ -407,7 +413,8 @@ beforeEach(() => {
       case "list_models":
         if (cliGone) throw cliGoneError;
         return (args as { provider: string }).provider === "codex"
-          ? [{ id: "gpt-test", displayName: "GPT Test", description: null, isDefault: true }]
+          ? [{ id: "gpt-test", displayName: "GPT Test", description: null, isDefault: true,
+            efforts: [{ id: "low", description: "Fast" }, { id: "high", description: "Thorough" }], defaultEffort: "low" }]
           : ["opus", "sonnet", "haiku"].map((id) => ({ id, displayName: id, description: id === "sonnet" ? "Everyday tasks" : null, isDefault: false }));
       case "set_account_model":
         return null;
@@ -1444,6 +1451,8 @@ test("Chats: Claude Code default login is preselected; the first message starts 
   expect(await within(log).findByText("120")).toBeVisible();
   expect(within(log).getByText("budget", { selector: "strong" })).toBeVisible();
   expect(within(log).getByText("Used 1 action")).toBeVisible();
+  // Tokens the reply used, where the provider reports them.
+  expect(within(log).getByText("12,000 tokens in (10,000 cached) · 86 out")).toBeVisible();
   expect(await screen.findByRole("tab", { name: "What is the budget?" })).toBeVisible();
   expect(screen.getByLabelText("1 open chats")).toHaveTextContent("1");
   // The model picker sits beside Send and changes the model for later replies.
@@ -1468,6 +1477,26 @@ test("Chats: Claude Code default login is preselected; the first message starts 
   expect(await screen.findByText(/Switching starts a new conversation/)).toBeVisible();
   await user.click(screen.getByRole("menuitemradio", { name: "Codex - default" }));
   expect(calls.find((c) => c.cmd === "chat_set_account")?.args).toEqual({ id: "c1", provider: "codex", accountId: null });
+  // A Codex chat asks before commands and edits until the user picks another mode; full access needs a confirmation.
+  const modes = await screen.findByRole("combobox", { name: "Permissions" });
+  expect(modes).toHaveValue("approval-required");
+  await user.selectOptions(modes, "auto");
+  expect(calls.find((c) => c.cmd === "chat_set_mode")?.args).toEqual({ id: "c1", mode: "auto", confirm: false });
+  await waitFor(() => expect(modes).toHaveValue("auto"));
+  await user.selectOptions(modes, "full-access");
+  expect(calls.filter((c) => c.cmd === "chat_set_mode")).toHaveLength(1);
+  await user.click(await screen.findByRole("button", { name: "Give full access" }));
+  expect(calls.filter((c) => c.cmd === "chat_set_mode").at(-1)?.args).toEqual({ id: "c1", mode: "full-access", confirm: true });
+  // Codex models list their effort levels; the chosen one goes with later replies.
+  await user.click(within(screen.getByRole("region", { name: /^Chat:/ })).getByRole("button", { name: /^Model and account/ }));
+  expect(await screen.findByRole("menuitemradio", { name: /Default effort/ })).toBeVisible();
+  await user.click(screen.getByRole("menuitemradio", { name: /^high/ }));
+  expect(calls.find((c) => c.cmd === "chat_set_effort")?.args).toEqual({ id: "c1", effort: "high" });
+  // Plan: Codex plans first and changes nothing until it is turned off.
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  await user.click(screen.getByRole("button", { name: "Plan" }));
+  expect(calls.find((c) => c.cmd === "chat_set_plan")?.args).toEqual({ id: "c1", plan: true });
+  expect(await screen.findByRole("button", { name: "Plan", pressed: true })).toBeVisible();
   await waitFor(() => expect(chatPicker).toHaveTextContent("Codex - default"));
   await user.keyboard("{Escape}");
   // Project memory edits the folder's CLAUDE.md, shared by every chat there.
