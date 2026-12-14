@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { documentDir } from "@tauri-apps/api/path";
-import { ArrowUp, BookOpen, Check, FileText, FolderOpen, Globe, ListChecks, Paperclip, PencilLine, Plug, Plus, Search, Square, SquareTerminal, Trash2, X } from "lucide-react";
+import { ArrowUp, BookOpen, Check, FileText, FolderOpen, Globe, ListChecks, LoaderCircle, Paperclip, PencilLine, Plug, Plus, Search, Square, SquareTerminal, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog, Dialog, DialogContent, type ConfirmRequest } from "@/components/ui/dialog";
 import { ConfirmAgain, ModelPicker } from "@/ModelSelect";
 import { FilePreview, Markdown } from "@/Markdown";
-import { api, type AgentQuestion, errorMessage, PROVIDERS, type Account, type ChatMsg, type ChatStep, type ChatWait, type CliChat, type CliChatSummary, needsReconfirm, type ProviderKind, type RuntimeMode } from "@/ipc";
+import { api, type AgentQuestion, type ChatTask, errorMessage, PROVIDERS, type Account, type ChatMsg, type ChatStep, type ChatWait, type CliChat, type CliChatSummary, needsReconfirm, type ProviderKind, type RuntimeMode } from "@/ipc";
 
 const OPEN_KEY = "orkivo.chats.open";
 const MCP_OFF_KEY = "orkivo.chats.mcpOff";
@@ -236,6 +236,42 @@ function McpToggle({ off, disabled, onChange }: { off: boolean; disabled?: boole
       title={off ? "MCP servers are off: the first reply starts sooner, but the AI cannot use tools such as Databases" : "MCP servers start before the first reply. Turn them off for a faster start when you don't need tools such as Databases"}>
       <Plug aria-hidden className="mr-1 inline size-3.5" />{off ? "MCP off" : "MCP on"}
     </button>
+  );
+}
+
+/** Commands and tasks the AI left running (dev servers, watchers); each can be stopped. Shown only while there are some. */
+function TasksButton({ chatId, visible, busy }: { chatId: string; visible: boolean; busy: boolean }) {
+  const [tasks, setTasks] = useState<ChatTask[]>([]);
+  const [open, setOpen] = useState(false);
+  const refresh = useCallback(() => void api.chatTasks(chatId).then(setTasks, () => setTasks([])), [chatId]);
+  useEffect(() => {
+    if (!visible) return;
+    refresh();
+    const timer = setInterval(refresh, 3000);
+    return () => clearInterval(timer);
+  }, [visible, busy, refresh]);
+  const stop = (taskId?: string) => void api.chatTaskStop(chatId, taskId).finally(refresh);
+  if (tasks.length === 0) return null;
+  return (
+    <span className="relative">
+      <button type="button" aria-expanded={open} className={pill} onClick={() => setOpen(!open)}
+        title="Commands and tasks the AI left running. They end when you stop them, delete the chat or quit Orkivo">
+        <LoaderCircle aria-hidden className="mr-1 inline size-3.5 animate-spin" />Tasks {tasks.length}
+      </button>
+      {open && (
+        <div className="absolute bottom-full left-0 z-10 mb-2 w-80 rounded-lg border bg-background p-2 shadow-md">
+          <ul aria-label="Running tasks" className="flex flex-col gap-1">
+            {tasks.map((t) => (
+              <li key={t.id} className="flex items-center gap-2 text-xs">
+                <span className="min-w-0 flex-1 truncate font-mono" title={t.label}>{t.label}</span>
+                <Button size="sm" variant="outline" aria-label={`Stop ${t.label}`} onClick={() => stop(t.id)}>Stop</Button>
+              </li>
+            ))}
+          </ul>
+          {tasks.length > 1 && <Button size="sm" variant="ghost" className="mt-1 w-full" onClick={() => stop()}>Stop all</Button>}
+        </div>
+      )}
+    </span>
   );
 }
 
@@ -475,6 +511,7 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
           footer={<><ProjectMemory chatId={id} provider={chat.provider} />
             <PlanToggle plan={!!chat.plan} disabled={!!pending}
               onChange={(plan) => void api.chatSetPlan(id, plan).then(setChat, (e) => setError(errorMessage(e)))} />
+            <TasksButton chatId={id} visible={visible} busy={!!pending} />
             <ModeSelect mode={chat.runtimeMode ?? "approval-required"} disabled={!!pending}
               onChange={(mode, confirmed) => void api.chatSetMode(id, mode, confirmed).then(setChat, (e) => setError(errorMessage(e)))} />
             {chat.provider === "claudeCode" && <McpToggle off={!!chat.mcpOff} disabled={!!pending}

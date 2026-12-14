@@ -4,7 +4,7 @@
 //! process per chat on its control protocol), Codex in `engine::codex` (`codex app-server`), with
 //! the chat's runtime mode. Each chat is a JSON file in Orkivo's data folder.
 
-use crate::engine::RuntimeMode;
+use crate::engine::{RuntimeMode, TaskInfo, check_task_id};
 use crate::engine::{claude, codex};
 use crate::inventory::cli_command;
 use crate::plain_path;
@@ -604,6 +604,32 @@ async fn run(
         return engine.turn(chat, text, cancel, reply, emit).await;
     }
     claude::turn(store, chat, home, text, extra_dir, cancel, reply, emit).await
+}
+
+/// Background terminals (Codex) or tasks (Claude) still running for the chat (docs §6.6).
+pub async fn tasks(dir: &Path, id: &str, home: Option<&str>) -> Result<Vec<TaskInfo>> {
+    let chat = get(dir, id)?;
+    Ok(match (chat.provider, &chat.session) {
+        (ProviderKind::ClaudeCode, _) => claude::tasks(&chat.id),
+        (ProviderKind::Codex, Some(thread)) => codex::tasks(home, thread).await,
+        (ProviderKind::Codex, None) => vec![],
+    })
+}
+
+/// Stops one of the chat's tasks, or all (`task` None).
+pub async fn stop_tasks(
+    dir: &Path,
+    id: &str,
+    home: Option<&str>,
+    task: Option<&str>,
+) -> Result<()> {
+    let task = task.map(check_task_id).transpose()?;
+    let chat = get(dir, id)?;
+    match (chat.provider, &chat.session) {
+        (ProviderKind::ClaudeCode, _) => claude::stop_tasks(&chat.id, task).await,
+        (ProviderKind::Codex, Some(thread)) => codex::stop_tasks(home, thread, task).await,
+        (ProviderKind::Codex, None) => Ok(()),
+    }
 }
 
 /// Answers an approval request shown in a chat. `answers` (question → answer) is for

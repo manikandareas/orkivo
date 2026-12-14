@@ -2,7 +2,7 @@
 //! login, one thread per chat, replies streamed as chat events, approvals and questions answered
 //! in the chat, and Stop that interrupts the turn and ends the commands it started.
 use super::rpc::{Incoming, Rpc, RpcError};
-use super::{RuntimeMode, version, wire};
+use super::{RuntimeMode, TaskInfo, version, wire};
 use crate::cli_chat::{Chat, ChatEvent, Message, PENDING, Step, TokenUsage};
 use crate::provider::ProviderKind;
 use crate::storage::Store;
@@ -59,6 +59,35 @@ pub async fn engine(store: &Store, home: Option<&str>) -> Result<Arc<Engine>> {
     all.insert(key.clone(), e.clone());
     reap_when_idle(key, Arc::downgrade(&e));
     Ok(e)
+}
+
+/// The running engine for this login and whether it has the thread loaded. Never starts one:
+/// background terminals end with their app-server, so without one there is nothing to list.
+async fn running(home: Option<&str>, thread: &str) -> Option<Arc<Engine>> {
+    let all = ENGINES.lock().await;
+    all.iter()
+        .find(|((_, h), e)| {
+            h.as_deref() == home
+                && e.alive.load(Ordering::SeqCst)
+                && e.loaded.lock().unwrap().contains_key(thread)
+        })
+        .map(|(_, e)| e.clone())
+}
+
+/// Commands still running in the chat's thread (docs §6.6).
+pub async fn tasks(home: Option<&str>, thread: &str) -> Vec<TaskInfo> {
+    match running(home, thread).await {
+        Some(e) => e.terminals(thread).await,
+        None => vec![],
+    }
+}
+
+/// Ends one background terminal of the chat's thread, or all (`None`).
+pub async fn stop_tasks(home: Option<&str>, thread: &str, process: Option<&str>) -> Result<()> {
+    match running(home, thread).await {
+        Some(e) => e.stop_terminals(thread, process).await,
+        None => Ok(()),
+    }
 }
 
 /// Ends every engine (Orkivo is quitting).
@@ -159,6 +188,55 @@ impl Engine {
     ) -> std::result::Result<Value, RpcError> {
         self.touch();
         self.rpc.request(method, params, timeout).await
+    }
+
+    /// Background terminals of a thread (experimental API).
+    // shortcut: a Codex without `thread/backgroundTerminals/*` lists nothing here (Stop during
+    // a reply still ends its commands); track `item/*` commands if such a Codex is supported.
+    async fn terminals(&self, thread: &str) -> Vec<TaskInfo> {
+        let Ok(list) = self
+            .rpc
+            .request(
+                "thread/backgroundTerminals/list",
+                json!({"threadId": thread}),
+                STOP_CALL,
+            )
+            .await
+        else {
+            return vec![];
+        };
+        list["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| {
+                Some(TaskInfo {
+                    id: t["processId"].as_str()?.chars().take(128).collect(),
+                    label: t["command"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(300)
+                        .collect(),
+                })
+            })
+            .take(100)
+            .collect()
+    }
+
+    async fn stop_terminals(&self, thread: &str, process: Option<&str>) -> Result<()> {
+        let (method, params) = match process {
+            Some(p) => (
+                "thread/backgroundTerminals/terminate",
+                json!({"threadId": thread, "processId": p}),
+            ),
+            None => (
+                "thread/backgroundTerminals/clean",
+                json!({"threadId": thread}),
+            ),
+        };
+        self.rpc.request(method, params, STOP_CALL).await?;
+        Ok(())
     }
 
     /// The chat's thread in this engine, resumed if the chat has one, otherwise started; with
@@ -956,6 +1034,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn background_terminals_are_listed_and_stopped() {
+        let (e, server) = engine(include_str!(
+            "../../tests/fixtures/engine/codex/terminals.ndjson"
+        ));
+        let listed = e.terminals("t1").await;
+        assert_eq!(
+            listed,
+            [TaskInfo {
+                id: "69790".into(),
+                label: "sleep 301".into()
+            }]
+        );
+        e.stop_terminals("t1", Some("69790")).await.unwrap();
+        assert!(e.terminals("t1").await.is_empty());
+        e.stop_terminals("t1", None).await.unwrap();
+        // A Codex without the experimental API lists nothing.
+        assert!(e.terminals("t1").await.is_empty());
+        server.finish().await;
+    }
+
+    #[tokio::test]
     async fn a_codex_older_than_the_floor_is_refused() {
         let (e, _server) = engine(concat!(
             r#"{"type":"expect_outbound","frame":{"id":1,"method":"initialize","params":"<any>"}}"#,
@@ -1082,6 +1181,58 @@ mod tests {
             "resume lost the thread: {}",
             reply.text
         );
+    }
+
+    /// G3 with the real Codex CLI (uses quota): a command left running is listed, `terminate`
+    /// ends it, and ending the engine ends another one. Run by hand:
+    /// `ORKIVO_NATIVE_CODEX=$(which codex) cargo test -p orkivo-core native_codex_terminals -- --ignored`
+    #[tokio::test]
+    #[ignore = "runs the real Codex CLI and uses quota"]
+    async fn native_codex_terminals() {
+        let program =
+            PathBuf::from(std::env::var("ORKIVO_NATIVE_CODEX").expect("ORKIVO_NATIVE_CODEX"));
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = chat(None);
+        c.runtime_mode = RuntimeMode::FullAccess;
+        c.effort = "low".into();
+        c.folder = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let alive = |pat: &str| {
+            let out = std::process::Command::new("pgrep")
+                .args(["-f", pat])
+                .output()
+                .unwrap();
+            !out.stdout.is_empty()
+        };
+        assert!(!alive("sleep 30[45]"), "end other `sleep 304/305` first");
+        let e = Engine::start(program, None).await.unwrap();
+        let none = CancellationToken::new();
+        let background = |n: u32| {
+            format!(
+                "Start the shell command `sleep {n}` so that it keeps running in the background as a background terminal, and do not wait for it to finish. Then reply with just: started"
+            )
+        };
+        let (r, _, _) = turn(&e, &mut c, &background(304), &none, |_| {}).await;
+        r.unwrap();
+        let thread = c.session.clone().unwrap();
+        let listed = e.terminals(&thread).await;
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        e.stop_terminals(&thread, Some(&listed[0].id))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!alive("sleep 304"), "terminate ended it");
+
+        let (r, _, _) = turn(&e, &mut c, &background(305), &none, |_| {}).await;
+        r.unwrap();
+        assert!(alive("sleep 305"));
+        drop(e);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!alive("sleep 305"), "ending the engine ended its terminal");
     }
 
     #[test]

@@ -6,7 +6,7 @@ title: Provider engine
 
 # Provider engine (Codex app-server and Claude Code control protocol)
 
-Status: **Accepted** plan (human, 2026-12-14), see [ADR 0024](adr/0024-provider-engine.md). P0, P1 and P2 are built (§10); P3 to P5 are not. Decisions on the open questions are in §14.
+Status: **Accepted** plan (human, 2026-12-14), see [ADR 0024](adr/0024-provider-engine.md). P0 to P3 are built (§10); P4 and P5 are not. Decisions on the open questions are in §14.
 
 This document describes how Orkivo talks to Codex and Claude Code the way [T3 Code](https://github.com/pingdotgg/t3code) (MIT) does, rewritten in Rust inside `orkivo-core`, so that the CLIs' own features keep working in Orkivo: permission modes, approvals, interrupt, steering, background terminals and tasks, resume, fork, revert, compact, models, usage and sign-in state.
 
@@ -215,13 +215,14 @@ UI rule (from T3 Code): one pending request per item; a request still open when 
 
 | Feature | Codex | Claude Code | |
 |---|---|---|---|
-| Start | the agent runs a command that keeps running (`item/commandExecution/*`, `terminalInteraction`) | `Bash` with `run_in_background`, `Task` subagents → `system/task_started` | ✅ Claude start seen |
-| List | `thread/backgroundTerminals/list {threadId}` → `{data, nextCursor}` (**experimental API**, shipped by decision 2026-12-14) | tracked from `task_started` / `task_progress` / `task_notification` | ◻ |
-| Output | `item/commandExecution/outputDelta`, `process/outputDelta` | `task_progress`, task output file path | ◻ |
-| Terminate one | `thread/backgroundTerminals/terminate {threadId, processId}` → `{terminated}` | `stop_task {task_id}` | ◻ |
-| Terminate all | `thread/backgroundTerminals/clean {threadId}` | `stop_task` for each live task | ◻ |
+| Start | the agent runs a command that keeps running: its `commandExecution` item stays `inProgress` after `turn/completed` | `Bash` with `run_in_background`, `Task` subagents → `system/task_started` | ✅ both |
+| List | `thread/backgroundTerminals/list {threadId}` → `{data: [{itemId, processId, command, cwd, osPid}], nextCursor}` (**experimental API**, shipped by decision 2026-12-14) | `system/background_tasks_changed {tasks: [{task_id, description, task_type}]}`, the whole live list each time | ✅ both (built) |
+| Output | `item/commandExecution/outputDelta`, `process/outputDelta` | `task_progress`, `task_notification.output_file` | not shown yet |
+| Terminate one | `thread/backgroundTerminals/terminate {threadId, processId}` → `{terminated:true}` | `stop_task {task_id}` → `task_updated {patch:{status:"killed"}}`, `task_notification {status:"stopped"}` | ✅ both (built) |
+| Terminate all | `thread/backgroundTerminals/clean {threadId}` → `{}` | `stop_task` for each listed task | ✅ both (built) |
+| Task ends while the chat waits | nothing happens | **Claude starts a reply by itself** (`system/init` … `result`), which uses quota | ✅ Claude (spike) |
 
-Turning tasks on for Claude means removing `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` (ADR 0020). The idle reaper then must not end a Claude process that has live tasks, and the chat shows them in a panel with Stop buttons. If a Codex build answers `thread/backgroundTerminals/*` with "method not found", the panel lists only the commands seen in the turn's items and Stop falls back to interrupting the turn.
+Built in P3: `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` (ADR 0020) is removed. A waiting Claude process is read by a background reader (`claude::wait_idle`) that keeps the task list current, reads to its end any reply Claude starts by itself when a task ends, and denies that reply's requests, since nobody can answer them. Such a reply is saved in the chat as an assistant message before the user's next message (decision 2026-12-14); it is held in memory until then, so quitting Orkivo first loses it from the chat (Claude's session keeps it). The idle reaper and the three-idle limit never end a Claude process with live tasks. The chat footer shows **Tasks n** while something runs, with Stop per task and Stop all; it polls `chat_tasks` every 3 s while the chat is visible. Codex terminals are listed only from an app-server that is already running and has the thread loaded; none is started for it. If a Codex build answers `thread/backgroundTerminals/*` with an error, the panel lists nothing (not the commands seen in the turn's items, as first planned) and Stop during a reply still ends that reply's commands.
 
 ### 6.7 Not supported
 
@@ -253,19 +254,20 @@ Background tasks are not stored; they end with the process.
 | `chat_permission(id, allow, answers?)` | unchanged (built): the id is Orkivo's, never the CLI's. "Allow for this session" stays in the chat view, which answers later requests of the same kind (`Command`, `Edit`, `Permissions`) itself |
 | `chat_set_mode(id, mode, confirm)` | built for both providers; full access needs `confirm: true`, sent after a confirmation dialog |
 | `chat_set_effort(id, effort)`, `chat_set_plan(id, plan)` | built; the model picker has an Effort group when the model lists levels, Plan is a toggle in every chat |
-| `chat_tasks(id)` / `chat_task_stop(id, taskId?)` | new; no `taskId` = stop all |
+| `chat_tasks(id)` / `chat_task_stop(id, taskId?)` | built; no `taskId` = stop all; a Claude task id must be one Claude listed |
+| `chat_delete(id)` | built: ends the chat's Codex terminals (`clean`) and its waiting Claude process with its tasks before the record is removed |
 | `chat_fork(id, messageIndex?)`, `chat_revert(id, messageIndex)`, `chat_compact(id)`, `chat_rename(id, title)` | new |
 | `account_status(provider, accountId?)` | new; starts the engine without a thread and returns sign-in, plan and quota |
 | `account_login_start(provider=codex, accountId?)` / `account_login_cancel` | new for Codex; Claude keeps the PTY sign-in |
 
 ### 7.3 Events (`ChatEvent`, streamed on the chat's Channel)
 
-Existing: `Waiting`, `Text`, `Step`, `Permission`. Added: `Reasoning {text}`, `Turn {state: started|completed|interrupted|failed, error?}`, `Permission` gains `options` and `kind` (`command | edit | permissions | question | elicitation`), `Task {id, label, state: running|done|failed|stopped, outputTail?}`, `Usage {input, output, cached, costUsd?}`, `Quota {…}` (also feeds Overview usage), `Plan {steps}`, `Notice {level, text}` for `warning`, `configWarning`, `deprecationNotice`, `api_retry`.
+Existing: `Waiting`, `Text`, `Step`, `Permission`. Added: `Reasoning {text}`, `Turn {state: started|completed|interrupted|failed, error?}`, `Permission` gains `options` and `kind` (`command | edit | permissions | question | elicitation`), `Task` (not built: the panel polls `chat_tasks` instead), `Usage {input, output, cached, costUsd?}`, `Quota {…}` (also feeds Overview usage), `Plan {steps}`, `Notice {level, text}` for `warning`, `configWarning`, `deprecationNotice`, `api_retry`.
 
 ## 8. Process lifecycle and cleanup
 
 - **Codex:** one app-server per Codex account, started on first use, kept while any chat of that account is open or for 5 minutes idle. Threads are unsubscribed (`thread/unsubscribe`) when a chat closes.
-- **Claude:** one process per chat, the same reuse rules as ADR 0020 (at most three idle, five minutes), plus "never reap with live tasks".
+- **Claude:** one process per chat, the same reuse rules as ADR 0020 (at most three idle, five minutes), plus "never reap with live tasks" (built in P3). Closing a waiting process stops its tasks with `stop_task` before stdin closes; `close_idle` (chat deleted, Orkivo quitting) drops the process at once, which kills its tree. The spike showed why the tree kill matters: a background `sleep` outlived a killed `claude`.
 - **Stop order:** answer open requests → interrupt the turn → terminate background terminals / stop tasks → close stdin → wait 2 s → kill the tree.
 - **Process tree (spike and G0 findings):** commands the agent runs leave the CLI's process group, and both CLIs start them in **a session of their own**: Codex every shell command (`sid` = the command's pid, parent = `codex`), Claude its background Bash. After `turn/interrupt`, Codex leaves a running command alive. A session kill (`pty::kill_session`) therefore misses them, and Codex only cleans them up itself when it exits normally. `wire.rs` (built in P0) handles this:
   - Unix: the engine starts in its own session (`setsid`). Every 2 s, and when `shutdown` starts, it reads the process table (`/proc` on Linux, `proc_listallpids` and `proc_pidinfo` on macOS) and adds the engine's descendants, by parent pid, with their start times to a known set. Drivers also call `Process::track_now()` whenever the CLI reports a tool or task starting (Codex `item/started`, Claude `tool_use` and `task_started`), so tracking does not wait for the timer. Stopping kills every known pid whose start time still matches, everything below it, and the engine's session. A pid that was reused has another start time and is left alone: start times are clock ticks on Linux and microseconds on macOS (an earlier `ps -o lstart` version had whole seconds, so a pid reused within the same second would have matched).
@@ -292,7 +294,7 @@ Each phase ends with QA, native smoke on macOS, Linux and Windows, and human app
 | **P0 Foundations** (built 2026-12-14) | `wire.rs` (session, descendant tracking, crash registry swept at app start, Windows Job Object, transcript recorder), `rpc.rs`, `replay.rs`, `version.rs`, `examples/record_transcript.rs` | G0: an agent's `sleep 300` is gone after interrupt, chat close and an Orkivo crash, on all three systems, for both CLIs |
 | **P1 Codex engine** (built 2026-12-14, `engine/codex.rs`) | app-server per account, thread per chat, turns, streaming, approvals, questions, interrupt, resume, models, usage, quota; remove `codex exec`; move `usage.rs`'s app-server calls onto the engine; runtime mode picker, effort, Plan, tokens per reply | G1: replay fixtures pass in CI; native turn, deny, interrupt, resume on all three systems |
 | **P2 Claude engine** (built 2026-12-14, `engine/claude.rs`) | control protocol on the persistent process: `initialize`, `set_permission_mode`, `interrupt` (instead of kill); model and effort by restart with `--resume` (§4.2), `can_use_tool` over stdio replacing the MCP helper, plan mode and `ExitPlanMode` | G2: allow, allow for session, deny, question and plan exit work natively on all three systems; `chat_permission.rs` removed |
-| **P3 Background work** | Codex background terminals (experimental API), Claude tasks and `stop_task`, task panel, reaper rule | G3: every started task or terminal is listed and stoppable, and none survives chat close |
+| **P3 Background work** (built 2026-12-14) | Codex background terminals (experimental API), Claude tasks and `stop_task`, task panel, reaper rule | G3: every started task or terminal is listed and stoppable, and none survives chat close |
 | **P4 Thread operations** | steer, fork, revert, compact, rename, MCP status and reconnect | G4: replay fixtures per operation |
 | **P5 Sign-in in-band** | onboarding and accounts use `account/read` / `initialize`; Codex sign-in through `account/login/start` / `account/login/completed` / `account/login/cancel` instead of `codex login` on a PTY | G5: Codex sign-in, cancel and a pasted-code-free browser flow on all three systems; Claude sign-in unchanged (`claude auth login`) |
 
@@ -348,6 +350,10 @@ Replay tests (`cargo test -p orkivo-core engine::codex`, in CI): a reply with st
 ### G2, 2026-12-14, macOS arm64
 
 Native, no quota (no model call), Claude Code 2.1.332: the argv of §4.2 without `-p`, with `--mcp-config {"mcpServers":{}} --strict-mcp-config`, answered `initialize` (`claude_code_version`, `current_permission_mode:"default"`), `set_permission_mode {mode:"plan"}` and `interrupt` with `success`. Replay tests (`cargo test -p orkivo-core engine::claude`, in CI): a reply with steps and its session, deny / allow / question / MCP form / unknown request, Plan switched in place and left by allowing `ExitPlanMode`, Stop that interrupts and keeps the process, a failed reply that closes it, a Claude below the floor; plus a fake CLI on Unix that checks process reuse, restart on changed settings, Stop and failure. Native turns (`native_claude`, ignored by default; `ORKIVO_NATIVE_CLAUDE=$(which claude) cargo test -p orkivo-core native_claude -- --ignored`: Claude Code 2.1.332 with `haiku`): Write denied (file not written), Write allowed (file written), `AskUserQuestion` answered (reply used the answer), Plan left by allowing `ExitPlanMode` (chat's Plan turned off), Stop mid-stream (process kept and answered the next message): all passed in 33.8 s. Linux and Windows native: not run.
+
+### G3, 2026-12-14, macOS arm64
+
+Spike (quota approved), Claude Code 2.1.332 with `haiku` and codex-cli 0.177.4: the frames in §6.6 were seen as listed; `stop_task` and `terminate` ended the commands; a Claude background task that ended while the process waited made Claude reply by itself; closing Claude's stdin with a live task did not end Claude within 10 s, and the task outlived a kill of `claude` alone. Replay tests (in CI): Claude tasks listed, only a listed task stopped, a reply Claude started while waiting kept and its tool request denied (`claude/tasks.ndjson`); Codex list, terminate, clean and a Codex without the API (`codex/terminals.ndjson`); the fake Claude CLI on Unix saves a self-started reply before the next message. Native through Orkivo's code (ignored by default, use quota): `native_claude_tasks` (Claude Code 2.1.332, `haiku`): a background `sleep` listed, ended by `stop_task` with the list following, another one ended by closing the chat's waiting process, passed in 19.8 s; `native_codex_terminals` (codex-cli 0.177.4): a `sleep` left running listed, ended by `terminate`, another one ended with the engine, passed in 26.6 s; no `sleep` was left afterwards. Linux and Windows native: not run.
 
 ## 14. Decisions (human, 2026-12-14)
 

@@ -1,0 +1,12 @@
+{"type": "transcript_start", "provider": "codex", "protocol": "codex.app-server", "version": "0.177.4", "scenario": "terminals", "note": "Hand-written from frames seen with codex-cli 0.177.4 on 2026-12-14 (P3 spike: `sleep 301` left running after its turn); ids and paths replaced."}
+{"type": "expect_outbound", "frame": {"id": 1, "method": "thread/backgroundTerminals/list", "params": {"threadId": "t1"}}}
+{"type": "emit_inbound", "frame": {"id": 1, "result": {"data": [{"itemId": "exec-1", "processId": "69790", "command": "sleep 301", "cwd": "/data/chat", "osPid": null, "cpuPercent": null, "rssKb": null}], "nextCursor": null}}}
+{"type": "expect_outbound", "frame": {"id": 2, "method": "thread/backgroundTerminals/terminate", "params": {"threadId": "t1", "processId": "69790"}}}
+{"type": "emit_inbound", "frame": {"id": 2, "result": {"terminated": true}}}
+{"type": "emit_inbound", "frame": {"method": "item/completed", "params": {"threadId": "t1", "turnId": "u1", "item": {"type": "commandExecution", "id": "exec-1", "status": "failed", "command": "/bin/zsh -lc 'sleep 301'", "processId": "69790"}}}}
+{"type": "expect_outbound", "frame": {"id": 3, "method": "thread/backgroundTerminals/list", "params": {"threadId": "t1"}}}
+{"type": "emit_inbound", "frame": {"id": 3, "result": {"data": [], "nextCursor": null}}}
+{"type": "expect_outbound", "frame": {"id": 4, "method": "thread/backgroundTerminals/clean", "params": {"threadId": "t1"}}}
+{"type": "emit_inbound", "frame": {"id": 4, "result": {}}}
+{"type": "expect_outbound", "frame": {"id": 5, "method": "thread/backgroundTerminals/list", "params": {"threadId": "t1"}}}
+{"type": "emit_inbound", "frame": {"id": 5, "error": {"code": -32601, "message": "method not found"}}}

@@ -62,6 +62,7 @@ let appRelease: { version: string; canInstall: boolean } | null;
 let updateError: unknown;
 let usageSnapshots: UsageSnapshot[];
 let usageError: unknown;
+let chatTasks: { id: string; label: string }[];
 const profile = { id: "p1", providerKind: "claudeCode", label: "Claude Code", executablePath: "/real/claude", createdAt: "", updatedAt: "" } as ConnectionProfile;
 const folderWs = { id: "w1", name: "Repo", rootPath: "/src/repo", category: null, createdAt: "", updatedAt: "" };
 const rec = (id: string, state: SessionRecord["state"], exitCode: number | null = null): SessionRecord => ({
@@ -85,6 +86,7 @@ const cliGoneError = { code: "EXECUTABLE_UNTRUSTED", message: "/old/claude: cann
 
 beforeEach(() => {
   documentsDir = null;
+  chatTasks = [];
   sessionStorage.clear();
   localStorage.setItem("orkivo.mode", "developer");
   localStorage.setItem("orkivo.onboarding", "done");
@@ -339,6 +341,11 @@ beforeEach(() => {
         return { id: "c1", provider: "codex", accountId: null, model: "", plan: (args as { plan: boolean }).plan, folder: "/home/u/skills/tidy", title: "What is the budget?", session: null, updatedAt: 5, messages: [] };
       case "chat_set_mode":
         return { id: "c1", provider: "codex", accountId: null, model: "", runtimeMode: (args as { mode: string }).mode, folder: "/home/u/skills/tidy", title: "What is the budget?", session: null, updatedAt: 5, messages: [] };
+      case "chat_tasks":
+        return chatTasks;
+      case "chat_task_stop":
+        chatTasks = chatTasks.filter((t) => (args as { taskId: string | null }).taskId !== null && t.id !== (args as { taskId: string }).taskId);
+        return null;
       case "chat_set_mcp_off":
         return { id: "c1", provider: "claudeCode", accountId: null, model: "", mcpOff: (args as { off: boolean }).off, folder: "/data/chats/files/c1", title: "What is the budget?", session: "s1", updatedAt: 3, messages: [] };
       case "open_link":
@@ -1474,6 +1481,13 @@ test("Chats: Claude Code default login is preselected; the first message starts 
   // Claude chats have the same permission modes and Plan as Codex chats.
   expect(screen.getByRole("combobox", { name: "Permissions" })).toHaveValue("approval-required");
   expect(screen.getByRole("button", { name: "Plan" })).toBeVisible();
+  // Commands the AI left running show as Tasks, each with Stop; none means no button.
+  expect(screen.queryByRole("button", { name: /^Tasks/ })).toBeNull();
+  chatTasks = [{ id: "b1", label: "npm run dev" }, { id: "b2", label: "tail -f log" }];
+  await user.click(await screen.findByRole("button", { name: "Tasks 2" }, { timeout: 4000 }));
+  await user.click(within(screen.getByRole("list", { name: "Running tasks" })).getByRole("button", { name: "Stop npm run dev" }));
+  expect(calls.find((c) => c.cmd === "chat_task_stop")?.args).toEqual({ id: "c1", taskId: "b1" });
+  expect(await screen.findByRole("button", { name: "Tasks 1" })).toBeVisible();
   // The account can be switched in a running chat too, from the same menu, which says what switching does.
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   await user.click(chatPicker);

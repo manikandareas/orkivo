@@ -74,6 +74,8 @@ export interface ChatStep { kind: "read" | "edit" | "search" | "web" | "command"
 export interface ChatWait { startMs: number; modelMs: number; mcp: string[]; retries: number; reason: string | null }
 /** How much a chat's agent may do without asking (ADR 0024); Codex chats follow it. */
 export type RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
+/** A command or task still running for a chat; `id` stops it. */
+export type ChatTask = { id: string; label: string };
 /** Tokens one reply used (Codex reports them). */
 export interface TokenUsage { input: number; cachedInput: number; output: number; reasoning: number }
 export interface ChatMsg { role: "user" | "assistant"; text: string; steps: ChatStep[]; error: string | null; attachments?: string[]; wait?: ChatWait; usage?: TokenUsage }
@@ -519,6 +521,10 @@ export const api = {
   notifyAway: (title: string, body: string, target: string | null) =>
     invoke<boolean>("notify_away", { title, body, target }).catch(() => false),
   chatSetMcpOff: (id: string, off: boolean) => invoke<CliChat>("chat_set_mcp_off", { id, off }),
+  /** Background terminals (Codex) or tasks (Claude) the chat's AI left running. */
+  chatTasks: (id: string) => invoke<ChatTask[]>("chat_tasks", { id }),
+  /** Stops one task, or all of the chat's tasks when `taskId` is omitted. */
+  chatTaskStop: (id: string, taskId?: string) => invoke<void>("chat_task_stop", { id, taskId: taskId ?? null }),
   chatDelete: (id: string) => invoke<void>("chat_delete", { id }),
   // `sessionId`: inspect that pane's current folder instead of the workspace folder.
   /** Opens a workspace file (office, audio, video, HTML) in its default app, or reveals it in the file manager. */

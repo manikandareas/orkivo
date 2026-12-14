@@ -10,6 +10,27 @@ pub mod wire;
 
 use serde::{Deserialize, Serialize};
 
+/// A background terminal (Codex) or task (Claude) still running, as the task panel lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskInfo {
+    /// Codex `processId` or Claude `task_id`; passed back to stop it.
+    pub id: String,
+    /// The command or the task's description.
+    pub label: String,
+}
+
+/// A task id from the UI: what both CLIs hand out (Claude `bq0dt1dyp`, Codex `69790`).
+pub fn check_task_id(id: &str) -> crate::Result<&str> {
+    let ok = !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c));
+    ok.then_some(id)
+        .ok_or_else(|| crate::Error::InvalidInput("invalid task id".into()))
+}
+
 /// How much the agent may do without asking (docs/provider-engine.md §5), from T3 Code.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

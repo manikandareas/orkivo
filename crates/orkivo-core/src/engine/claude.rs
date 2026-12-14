@@ -2,7 +2,7 @@
 //! chat on stream-json with the control protocol, kept between replies (ADR 0020). Approvals and
 //! questions arrive as `can_use_tool` and are answered in the chat; the runtime mode and Plan
 //! switch through `set_permission_mode`; Stop interrupts the turn and keeps the process.
-use super::{RuntimeMode, version, wire};
+use super::{RuntimeMode, TaskInfo, version, wire};
 use crate::cli_chat::{CHART_HINT, Chat, ChatEvent, Message, PENDING, Reply, Step, Wait};
 use crate::inventory::cli_command;
 use crate::provider::ProviderKind;
@@ -368,6 +368,15 @@ pub(crate) struct Session {
     key: u64,
     /// False once the process cannot take another message (it failed or exited).
     healthy: bool,
+    /// Background tasks still running, as Claude last listed them.
+    tasks: Arc<Mutex<Vec<TaskInfo>>>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Its tasks end with the process (`wire::Process` kills what is left).
+        self.tasks.lock().unwrap().clear();
+    }
 }
 
 impl Session {
@@ -387,6 +396,7 @@ impl Session {
             mode,
             key,
             healthy: true,
+            tasks: Arc::default(),
         }
     }
 
@@ -397,12 +407,7 @@ impl Session {
         extra_dir: Option<&str>,
         key: u64,
     ) -> Result<Session> {
-        let mut env = vec![(
-            // A task outliving its reply would start turns nobody asked for while the process
-            // waits; tasks come with the task panel (P3).
-            "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS".to_owned(),
-            "1".to_owned(),
-        )];
+        let mut env = Vec::new();
         if let Some(h) = home {
             env.push((ProviderKind::ClaudeCode.home_env().to_owned(), h.to_owned()));
         }
@@ -450,6 +455,7 @@ impl Session {
             .await?;
         let answer = async {
             while let Some(v) = self.inbound.recv().await {
+                self.note_tasks(&v).await;
                 match v["type"].as_str() {
                     Some("control_response") if v["response"]["request_id"] == id.as_str() => {
                         return match v["response"]["subtype"].as_str() {
@@ -512,11 +518,29 @@ impl Session {
         }
     }
 
-    /// Lets the CLI end by itself (stopping its MCP servers), then ends what is left.
-    async fn close(self) {
-        if let Some(p) = self.process {
+    /// Stop order (docs §8): stop its tasks, let the CLI end by itself (stopping its MCP
+    /// servers), then end what is left.
+    async fn close(mut self) {
+        let tasks = self.tasks.lock().unwrap().clone();
+        for t in tasks {
+            let _ = self.out.send(stop_task_frame(&t.id)).await;
+        }
+        if let Some(p) = self.process.take() {
             p.shutdown().await;
         }
+    }
+
+    /// Keeps the task list current; returns true when `v` was a task message.
+    async fn note_tasks(&self, v: &Value) -> bool {
+        let noted = note_tasks(&self.tasks, v);
+        // So a crash right after the start still finds the task (docs §8).
+        if noted
+            && v["subtype"] == "task_started"
+            && let Some(process) = &self.process
+        {
+            process.track_now().await;
+        }
+        noted
     }
 
     /// Runs one reply, streaming it to `emit` and into `reply`; `limits` collects the plan
@@ -547,6 +571,9 @@ impl Session {
                         self.healthy = false;
                         break Err(Error::Io(self.exit_reason()));
                     };
+                    if self.note_tasks(&v).await {
+                        continue;
+                    }
                     match v["type"].as_str() {
                         Some("control_request") => self.ask(&v, &mut st, &plan_left, after_plan, reply, emit),
                         Some("result") => {
@@ -742,29 +769,26 @@ impl Session {
             .out
             .send(json!({"type": "control_request", "request_id": id, "request": {"subtype": "interrupt"}}))
             .await;
-        let ended = async {
-            while let Some(v) = self.inbound.recv().await {
-                match v["type"].as_str() {
-                    Some("result") => return true,
-                    Some("control_request") => {
-                        let deny = match v["request"]["subtype"].as_str() {
-                            Some("can_use_tool") => success(
-                                &v["request_id"],
-                                json!({"behavior": "deny", "message": DECLINED, "interrupt": true}),
-                            ),
-                            _ => refusal(&v["request_id"]),
-                        };
-                        let _ = self.out.send(deny).await;
+        let ended = {
+            let this = &mut *self;
+            let drain = async {
+                while let Some(v) = this.inbound.recv().await {
+                    this.note_tasks(&v).await;
+                    match v["type"].as_str() {
+                        Some("result") => return true,
+                        Some("control_request") => {
+                            let _ = this.out.send(answer_unasked(&v, true)).await;
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
-            false
+                false
+            };
+            sent.is_ok()
+                && tokio::time::timeout(STOP_WAIT, drain)
+                    .await
+                    .unwrap_or(false)
         };
-        let ended = sent.is_ok()
-            && tokio::time::timeout(STOP_WAIT, ended)
-                .await
-                .unwrap_or(false);
         if !ended {
             self.healthy = false;
         }
@@ -789,73 +813,272 @@ fn forget(asks: &[String]) {
     }
 }
 
-/// A Claude process waiting for its chat's next message.
+/// A Claude process waiting for its chat's next message, read by `wait_idle` meanwhile.
+/// The session stays here, so ending it never waits for the reader; the reader holds its
+/// output while it waits.
 struct Idle {
     session: Session,
+    handback: CancellationToken,
+    reader: tokio::task::JoinHandle<Reader>,
     chat_session: Option<String>,
     /// Order of parking: finds the oldest, and tells an expiry timer whether it is still its process.
     turn: u64,
 }
 
+impl Idle {
+    fn has_tasks(&self) -> bool {
+        !self.session.tasks.lock().unwrap().is_empty()
+    }
+}
+
+/// What a waiting process's reader gives back: its output, and whether it is still usable.
+type Reader = (mpsc::Receiver<Value>, bool);
+
 static IDLE: LazyLock<Mutex<HashMap<String, Idle>>> = LazyLock::new(Default::default);
 
-/// The chat's waiting process, when it still fits. One that does not is closed.
-fn take_idle(chat: &Chat, key: u64) -> Option<Session> {
-    let mut idle = IDLE.lock().unwrap().remove(&chat.id)?;
-    if idle.session.key == key && idle.chat_session == chat.session && idle.session.is_ready() {
-        return Some(idle.session);
+/// Each chat's latest process, for the task panel: where to send `stop_task`, and its tasks
+/// (empty once the process ended).
+type Live = (wire::Outbox, Arc<Mutex<Vec<TaskInfo>>>);
+static LIVE: LazyLock<Mutex<HashMap<String, Live>>> = LazyLock::new(Default::default);
+
+/// Replies Claude wrote by itself while its chat waited, saved with the chat's next message.
+// shortcut: kept in memory, so quitting Orkivo first loses them (Claude's session still has
+// them); store them in the chat file if users miss them.
+static LEFT: LazyLock<Mutex<HashMap<String, Vec<String>>>> = LazyLock::new(Default::default);
+
+/// Reads a waiting process until `handback`, and until a reply it started by itself has ended:
+/// Claude starts one when a background task ends (docs §6.6). Its text is kept for the chat;
+/// nobody can answer its requests, so they are denied.
+async fn wait_idle(
+    mut inbound: mpsc::Receiver<Value>,
+    out: wire::Outbox,
+    tasks: Arc<Mutex<Vec<TaskInfo>>>,
+    chat_id: String,
+    handback: CancellationToken,
+) -> Reader {
+    let mut busy = false;
+    let mut healthy = true;
+    loop {
+        tokio::select! {
+            biased;
+            v = inbound.recv() => {
+                let Some(v) = v else {
+                    healthy = false;
+                    break;
+                };
+                if note_tasks(&tasks, &v) {
+                    continue;
+                }
+                match v["type"].as_str() {
+                    Some("control_request") => {
+                        let _ = out.send(answer_unasked(&v, false)).await;
+                    }
+                    Some("result") => {
+                        busy = false;
+                        if v["is_error"] == true {
+                            healthy = false;
+                        } else if let Some(text) = v["result"].as_str().filter(|t| !t.trim().is_empty()) {
+                            let mut left = LEFT.lock().unwrap();
+                            let replies = left.entry(chat_id.clone()).or_default();
+                            if replies.len() < 20 {
+                                replies.push(text.chars().take(MAX_REPLY).collect());
+                            }
+                        }
+                    }
+                    Some("stream_event" | "assistant" | "user") => busy = true,
+                    Some("system") if v["subtype"] == "init" => busy = true,
+                    _ => {}
+                }
+            }
+            () = handback.cancelled(), if !busy => break,
+        }
     }
-    tokio::spawn(idle.session.close());
+    (inbound, healthy)
+}
+
+/// Keeps `tasks` current from Claude's task messages; true when `v` was one.
+fn note_tasks(tasks: &Mutex<Vec<TaskInfo>>, v: &Value) -> bool {
+    if v["type"] != "system" {
+        return false;
+    }
+    match v["subtype"].as_str() {
+        Some("background_tasks_changed") => {
+            *tasks.lock().unwrap() = v["tasks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| {
+                    Some(TaskInfo {
+                        id: t["task_id"].as_str()?.chars().take(128).collect(),
+                        label: t["description"]
+                            .as_str()
+                            .unwrap_or("Background task")
+                            .chars()
+                            .take(300)
+                            .collect(),
+                    })
+                })
+                .take(100)
+                .collect();
+            true
+        }
+        Some("task_started" | "task_progress" | "task_updated" | "task_notification") => true,
+        _ => false,
+    }
+}
+
+/// The answer to a request nobody can show: a deny for a tool, an error for anything else.
+fn answer_unasked(v: &Value, interrupt: bool) -> Value {
+    match v["request"]["subtype"].as_str() {
+        Some("can_use_tool") => success(
+            &v["request_id"],
+            json!({"behavior": "deny", "message": DECLINED, "interrupt": interrupt}),
+        ),
+        _ => refusal(&v["request_id"]),
+    }
+}
+
+fn stop_task_frame(task_id: &str) -> Value {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    json!({"type": "control_request", "request_id": format!("t-{n}"),
+        "request": {"subtype": "stop_task", "task_id": task_id}})
+}
+
+/// The chat's waiting process, when it still fits. One that does not is closed. Waits for a
+/// reply Claude started by itself to end.
+async fn take_idle(chat: &Chat, key: u64) -> Option<Session> {
+    let idle = IDLE.lock().unwrap().remove(&chat.id)?;
+    let Idle {
+        mut session,
+        handback,
+        reader,
+        chat_session,
+        ..
+    } = idle;
+    handback.cancel();
+    let abort = reader.abort_handle();
+    match tokio::time::timeout(TURN_TIMEOUT, reader).await {
+        Ok(Ok((inbound, healthy))) => {
+            session.inbound = inbound;
+            session.healthy &= healthy;
+        }
+        _ => {
+            abort.abort();
+            return None; // dropping the session ends it
+        }
+    }
+    if session.key == key && chat_session == chat.session && session.is_ready() {
+        return Some(session);
+    }
+    tokio::spawn(session.close());
     None
 }
 
-/// Keeps the process for the chat's next message, for at most `IDLE_TIMEOUT`.
-fn park(chat: &Chat, session: Session) {
+/// Ends a waiting process: its tasks first, then the CLI, gently.
+async fn close_parked(i: Idle) {
+    i.reader.abort();
+    i.session.close().await;
+}
+
+/// Keeps the process for the chat's next message, for at most `IDLE_TIMEOUT` once it has no
+/// live tasks. A process with live tasks is never ended for being idle (docs §8).
+fn park(chat: &Chat, mut session: Session) {
     static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let turn = TURN.fetch_add(1, Ordering::Relaxed);
-    let oldest = {
+    let handback = CancellationToken::new();
+    let (_, closed) = mpsc::channel(1);
+    let inbound = std::mem::replace(&mut session.inbound, closed);
+    let reader = tokio::spawn(wait_idle(
+        inbound,
+        session.out.clone(),
+        session.tasks.clone(),
+        chat.id.clone(),
+        handback.clone(),
+    ));
+    let evicted = {
         let mut all = IDLE.lock().unwrap();
         all.insert(
             chat.id.clone(),
             Idle {
                 session,
+                handback,
+                reader,
                 chat_session: chat.session.clone(),
                 turn,
             },
         );
         let oldest = all
             .iter()
+            .filter(|(_, i)| !i.has_tasks())
             .min_by_key(|(_, i)| i.turn)
             .map(|(k, _)| k.clone());
         (all.len() > MAX_IDLE)
             .then(|| all.remove(&oldest?))
             .flatten()
     };
-    if let Some(i) = oldest {
-        tokio::spawn(i.session.close());
+    if let Some(i) = evicted {
+        tokio::spawn(close_parked(i));
     }
     let id = chat.id.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(IDLE_TIMEOUT).await;
-        let expired = {
-            let mut all = IDLE.lock().unwrap();
-            (all.get(&id).map(|i| i.turn) == Some(turn))
-                .then(|| all.remove(&id))
-                .flatten()
-        };
-        if let Some(i) = expired {
-            i.session.close().await;
+        loop {
+            tokio::time::sleep(IDLE_TIMEOUT).await;
+            let expired = {
+                let mut all = IDLE.lock().unwrap();
+                match all.get(&id) {
+                    Some(i) if i.turn == turn && i.has_tasks() => continue,
+                    Some(i) if i.turn == turn => all.remove(&id),
+                    _ => None,
+                }
+            };
+            if let Some(i) = expired {
+                close_parked(i).await;
+            }
+            return;
         }
     });
 }
 
-/// Ends waiting Claude processes: one chat's, or all (`None`).
+/// Ends waiting Claude processes and their tasks: one chat's, or all (`None`).
 pub fn close_idle(id: Option<&str>) {
     let mut all = IDLE.lock().unwrap();
-    match id {
-        Some(id) => drop(all.remove(id)),
-        None => all.clear(),
+    let gone: Vec<Idle> = match id {
+        Some(id) => all.remove(id).into_iter().collect(),
+        None => all.drain().map(|(_, i)| i).collect(),
+    };
+    // Dropping a session kills its process tree right away (`wire::Process`).
+    for i in gone {
+        i.reader.abort();
     }
+}
+
+/// Background tasks still running in the chat's Claude process.
+pub fn tasks(chat_id: &str) -> Vec<TaskInfo> {
+    LIVE.lock()
+        .unwrap()
+        .get(chat_id)
+        .map(|(_, t)| t.lock().unwrap().clone())
+        .unwrap_or_default()
+}
+
+/// Stops one listed task of the chat's Claude process, or all (`None`). Claude reports the end
+/// in its task list.
+pub async fn stop_tasks(chat_id: &str, task: Option<&str>) -> Result<()> {
+    let Some((out, tasks)) = LIVE.lock().unwrap().get(chat_id).cloned() else {
+        return Ok(());
+    };
+    let ids: Vec<String> = tasks
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|t| task.is_none_or(|id| id == t.id))
+        .map(|t| t.id.clone())
+        .collect();
+    for id in ids {
+        out.send(stop_task_frame(&id)).await?;
+    }
+    Ok(())
 }
 
 /// Runs one reply in the chat's Claude process, started (or resumed) when it has none that fits.
@@ -877,10 +1100,26 @@ pub(crate) async fn turn(
     let cmd = cli_command(store, ProviderKind::ClaudeCode, home).await?;
     let program = PathBuf::from(cmd.as_std().get_program());
     let key = context_key(&program, chat, home, extra_dir);
-    let mut session = match take_idle(chat, key) {
+    let session = take_idle(chat, key).await;
+    // Replies Claude wrote by itself while the chat waited come before the new message.
+    let left = LEFT.lock().unwrap().remove(&chat.id).unwrap_or_default();
+    let at = chat.messages.len().saturating_sub(1);
+    for (n, text) in left.into_iter().enumerate() {
+        let message = Message {
+            role: "assistant".into(),
+            text,
+            ..Default::default()
+        };
+        chat.messages.insert(at + n, message);
+    }
+    let mut session = match session {
         Some(s) => s,
         None => Session::start(program, home, chat, extra_dir, key).await?,
     };
+    LIVE.lock().unwrap().insert(
+        chat.id.clone(),
+        (session.out.clone(), session.tasks.clone()),
+    );
     if let Err(e) = session.set_mode(mode_name(chat)).await {
         session.close().await;
         return Err(e);
@@ -1098,6 +1337,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tasks_are_listed_and_stopped_and_a_reply_claude_starts_while_idle_is_kept() {
+        let (mut s, server) = session(include_str!(
+            "../../tests/fixtures/engine/claude/tasks.ndjson"
+        ))
+        .await;
+        let mut c = chat();
+        let (r, reply, _) = turn(
+            &mut s,
+            &mut c,
+            "Start the dev server and the build",
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await;
+        r.unwrap();
+        assert_eq!(labels(&reply), ["Ran npm run dev"]);
+        LIVE.lock()
+            .unwrap()
+            .insert(c.id.clone(), (s.out.clone(), s.tasks.clone()));
+        let ids = |list: Vec<TaskInfo>| list.into_iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(ids(tasks(&c.id)), ["b1", "b2"]);
+        // Only a listed task can be stopped.
+        stop_tasks(&c.id, Some("nope")).await.unwrap();
+        stop_tasks(&c.id, Some("b1")).await.unwrap();
+
+        // Waiting for the next message: the build ends, Claude replies by itself and asks to
+        // run something, which nobody can answer, so it is denied.
+        let handback = CancellationToken::new();
+        let (_, closed) = mpsc::channel(1);
+        let inbound = std::mem::replace(&mut s.inbound, closed);
+        let reader = tokio::spawn(wait_idle(
+            inbound,
+            s.out.clone(),
+            s.tasks.clone(),
+            c.id.clone(),
+            handback.clone(),
+        ));
+        server.finish().await;
+        let kept = async {
+            while !LEFT.lock().unwrap().contains_key(&c.id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), kept)
+            .await
+            .unwrap();
+        handback.cancel();
+        reader.await.unwrap();
+        assert!(tasks(&c.id).is_empty());
+        assert_eq!(
+            LEFT.lock().unwrap().remove(&c.id).unwrap(),
+            ["The build finished."]
+        );
+        drop(s);
+        LIVE.lock().unwrap().remove(&c.id);
+    }
+
+    #[tokio::test]
     async fn a_failed_reply_is_reported_and_closes_the_process() {
         let (mut s, server) = session(concat!(
             r#"{"type":"expect_outbound","frame":{"type":"control_request","request_id":"o-1","request":{"subtype":"initialize","hooks":{}}}}"#,
@@ -1278,6 +1575,8 @@ while read -r line; do
     *'"initialize"'*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"o-1","response":{"claude_code_version":"2.1.332"}}}' ;;
     *'"interrupt"'*) echo '{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"s1"}' ;;
     *hang*) echo "$init" ;;
+    *background*) echo "$init"; echo "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"$$\"}"
+      echo "$init"; echo '{"type":"result","subtype":"success","result":"The task finished."}' ;;
     *fail*) echo "$init"; echo '{"type":"result","subtype":"error","is_error":true,"result":"nope"}' ;;
     *) echo "$init"; echo "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"$$$flags\"}" ;;
   esac
@@ -1341,11 +1640,78 @@ done
         assert!(ask("fail", &go).await.error.unwrap().contains("nope"));
         assert!(!waiting());
 
+        // A reply Claude wrote by itself while the chat waited is saved before the next message.
+        ask("background", &go).await;
+        let after = send(&store, dir, &c.id, home, "after", &[], &go, |_| {})
+            .await
+            .unwrap();
+        let texts: Vec<&str> = after.messages[after.messages.len() - 4..]
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect();
+        assert_eq!(&texts[1..3], ["The task finished.", "after"]);
+
         let last = ask("six", &go).await;
         assert!(waiting());
         close_idle(Some(&c.id));
         assert_ne!(pid(&ask("seven", &go).await), pid(&last));
         close_idle(Some(&c.id));
+    }
+
+    /// G3 with the real Claude Code CLI (uses quota): a background task is listed, `stop_task`
+    /// ends it, and closing the chat's waiting process ends another one. Run by hand:
+    /// `ORKIVO_NATIVE_CLAUDE=$(which claude) cargo test -p orkivo-core native_claude_tasks -- --ignored`
+    #[tokio::test]
+    #[ignore = "runs the real Claude Code CLI and uses quota"]
+    async fn native_claude_tasks() {
+        let program =
+            PathBuf::from(std::env::var("ORKIVO_NATIVE_CLAUDE").expect("ORKIVO_NATIVE_CLAUDE"));
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = chat();
+        c.model = "haiku".into();
+        c.runtime_mode = RuntimeMode::FullAccess;
+        c.folder = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let alive = |pat: &str| {
+            let out = std::process::Command::new("pgrep")
+                .args(["-f", pat])
+                .output()
+                .unwrap();
+            !out.stdout.is_empty()
+        };
+        assert!(!alive("^sleep 30[23]$"), "end other `sleep 302/303` first");
+        let mut s = Session::start(program, None, &c, None, 0).await.unwrap();
+        let none = CancellationToken::new();
+        let background = |n: u32| {
+            format!(
+                "Use the Bash tool with run_in_background=true to run exactly: sleep {n}. Do not wait for it. Then reply with just: started"
+            )
+        };
+        let (r, _, _) = turn(&mut s, &mut c, &background(302), &none, |_| {}).await;
+        r.unwrap();
+        LIVE.lock()
+            .unwrap()
+            .insert(c.id.clone(), (s.out.clone(), s.tasks.clone()));
+        assert_eq!(tasks(&c.id).len(), 1, "the task is listed");
+        assert!(alive("^sleep 302$"));
+        park(&c, s);
+        stop_tasks(&c.id, None).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(tasks(&c.id).is_empty(), "the list follows stop_task");
+        assert!(!alive("^sleep 302$"), "stop_task ended it");
+
+        let mut s = take_idle(&c, 0).await.expect("still waiting");
+        let (r, _, _) = turn(&mut s, &mut c, &background(303), &none, |_| {}).await;
+        r.unwrap();
+        assert!(alive("^sleep 303$"));
+        park(&c, s);
+        close_idle(Some(&c.id));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!alive("^sleep 303$"), "closing the chat ended its task");
     }
 
     /// The real Claude Code CLI (uses the login's quota): allow, deny, a question, Plan and its

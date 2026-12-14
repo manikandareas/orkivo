@@ -1665,18 +1665,52 @@ fn chat_stop(runs: State<'_, ChatRuns>, id: String) {
     }
 }
 
-/// Deletes the chat record; files in its folder stay.
+/// Background terminals or tasks still running for the chat, for its task panel.
 #[tauri::command]
-fn chat_delete<Rt: tauri::Runtime>(
+async fn chat_tasks<Rt: tauri::Runtime>(
     app: tauri::AppHandle<Rt>,
+    store: State<'_, Store>,
+    id: String,
+) -> R<Vec<orkivo_core::engine::TaskInfo>> {
+    let dir = chats_dir(&app)?;
+    let chat = cli_chat::get(&dir, &id)?;
+    let home = account_home(&store, chat.provider, chat.account_id).await?;
+    Ok(cli_chat::tasks(&dir, &id, home.as_deref()).await?)
+}
+
+/// Stops one of the chat's tasks, or all of them (`task_id` None).
+#[tauri::command]
+async fn chat_task_stop<Rt: tauri::Runtime>(
+    app: tauri::AppHandle<Rt>,
+    store: State<'_, Store>,
+    id: String,
+    task_id: Option<String>,
+) -> R<()> {
+    let dir = chats_dir(&app)?;
+    let chat = cli_chat::get(&dir, &id)?;
+    let home = account_home(&store, chat.provider, chat.account_id).await?;
+    Ok(cli_chat::stop_tasks(&dir, &id, home.as_deref(), task_id.as_deref()).await?)
+}
+
+/// Deletes the chat record and ends what it still runs; files in its folder stay.
+#[tauri::command]
+async fn chat_delete<Rt: tauri::Runtime>(
+    app: tauri::AppHandle<Rt>,
+    store: State<'_, Store>,
     runs: State<'_, ChatRuns>,
     id: String,
 ) -> R<()> {
     if runs.0.lock().unwrap().contains_key(&id) {
         return Err(orkivo_core::Error::InvalidInput("Stop the reply first.".into()).into());
     }
+    let dir = chats_dir(&app)?;
+    if let Ok(chat) = cli_chat::get(&dir, &id) {
+        let home = account_home(&store, chat.provider, chat.account_id).await?;
+        // Codex keeps a thread's terminals while the app-server runs (docs §8).
+        let _ = cli_chat::stop_tasks(&dir, &id, home.as_deref(), None).await;
+    }
     orkivo_core::engine::claude::close_idle(Some(&id));
-    Ok(cli_chat::delete(&chats_dir(&app)?, &id)?)
+    Ok(cli_chat::delete(&dir, &id)?)
 }
 
 /// Folders inside an absolute folder, for the path bar's folder menus (names only, read-only).
@@ -2265,6 +2299,8 @@ fn with_commands<Rt: tauri::Runtime>(builder: tauri::Builder<Rt>) -> tauri::Buil
         chat_send,
         chat_stop,
         chat_permission,
+        chat_tasks,
+        chat_task_stop,
         chat_file_preview,
         chat_set_model,
         chat_set_mcp_off,
