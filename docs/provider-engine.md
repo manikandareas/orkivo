@@ -1,0 +1,368 @@
+---
+title: Provider engine
+---
+
+[Home](index.md) · [Install](install.md) · [User guide](guide.md) · [Development](development.md)
+
+# Provider engine (Codex app-server and Claude Code control protocol)
+
+Status: **Accepted** plan (human, 2026-12-14), see [ADR 0024](adr/0024-provider-engine.md). Nothing here is built yet. Decisions on the open questions are in §14.
+
+This document describes how Orkivo talks to Codex and Claude Code the way [T3 Code](https://github.com/pingdotgg/t3code) (MIT) does, rewritten in Rust inside `orkivo-core`, so that the CLIs' own features keep working in Orkivo: permission modes, approvals, interrupt, steering, background terminals and tasks, resume, fork, revert, compact, models, usage and sign-in state.
+
+## 1. Goals and non-goals
+
+Goals
+- One long-lived engine per provider that speaks the CLI's own structured protocol, with no Node, no adapter and no SDK between Orkivo and the CLI.
+- Feature parity with T3 Code for the basic Codex and Claude Code features listed in §6.
+- The user's installed CLI and existing sign-in are used as they are; Orkivo never reads or stores credentials.
+- Everything the agent starts is stopped when the user interrupts, closes the chat or quits Orkivo (§8).
+- Protocol changes are caught by replay tests, not by users (§11).
+
+Non-goals (not adopted from T3 Code)
+- Remote control, mobile, pairing, cloud, realtime voice, projects, plugin marketplace, Codex `fs/*`, user verification, gateway OAuth, environments.
+- ACP adapters (`codex-acp`, `claude-agent-acp`) and the Claude Agent SDK. They need Node, and the SDK is "© Anthropic PBC. All rights reserved" (§12).
+
+## 2. How T3 Code does it (studied 2026-12-14)
+
+| | Codex | Claude Code |
+|---|---|---|
+| Process | `codex app-server` (stdio) | `claude` started by the Agent SDK's `query()` |
+| Framing | newline-delimited JSON-RPC 2.0 without the `"jsonrpc"` field | newline-delimited JSON (`stream-json` in and out) |
+| T3 Code module | `packages/effect-codex-app-server`, `apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts` | `@anthropic-ai/claude-agent-sdk`, `apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts` |
+| Turn | `turn/start`, then `item/*` notifications until `turn/completed` | a `user` line, then `stream_event` / `assistant` / `user` lines until `result` |
+| Approval | server requests `item/commandExecution/requestApproval`, `item/fileChange/requestApproval`, `item/permissions/requestApproval` | control request `can_use_tool` |
+| Interrupt | `turn/interrupt` | control request `interrupt` |
+| Recorded wire tests | `apps/server/testkit/fixtures/*/codex_transcript.ndjson` | `apps/server/testkit/fixtures/*/claude_transcript.ndjson` |
+
+T3 Code's four runtime modes, used as Orkivo's modes (§5): `approval-required`, `auto-accept-edits`, `auto`, `full-access`. Plan is a separate interaction mode.
+
+## 3. Architecture
+
+```mermaid
+flowchart LR
+ UI[React Chats] -- typed IPC + Channel --> CMD[Tauri chat_* commands]
+ CMD --> ENG[engine::Engine]
+ ENG --> CX[engine::codex\nCodexDriver]
+ ENG --> CL[engine::claude\nClaudeDriver]
+ CX -- JSON-RPC stdio --> APP[codex app-server\none per Codex account]
+ CL -- stream-json + control --> CLI[claude\none per chat]
+ ENG --> TREE[wire: session, descendant tracking\nand Windows Job Object]
+ ENG --> STORE[(chat JSON files)]
+```
+
+### 3.1 Modules (`crates/orkivo-core/src/engine/`)
+
+| File | Owns |
+|---|---|
+| `mod.rs` | `Engine` (one per app), `EngineEvent`, `RuntimeMode`, `InteractionMode`, `Decision`, `Question`, `TaskInfo`; routes a chat to its driver |
+| `wire.rs` | spawn with an argv array, env and cwd; own OS session (`setsid`) plus descendant tracking and a crash registry (Unix), or a Job Object (Windows); reader task with a 4 MiB line cap; bounded write queue; stderr tail; transcript recorder (built in P0) |
+| `rpc.rs` | JSON-RPC client for Codex: id allocation, pending map of `oneshot` senders, timeouts, server-request dispatch, notification fan-out |
+| `codex.rs` | `CodexDriver`: one `codex app-server` per Codex account (`CODEX_HOME`), many threads in it; maps §6 features |
+| `claude.rs` | `ClaudeDriver`: one `claude` process per chat; control request/response correlation by `request_id`; maps §6 features |
+| `replay.rs` (`#[cfg(test)]`) | runs a driver against a recorded `*.ndjson` transcript instead of a process |
+
+`cli_chat.rs` keeps chat storage, attachments, project memory, previews and charts. Its process and parsing code moves into `engine/`. `chat_permission.rs` (the MCP approval helper) is removed in phase P2: approvals use the `stdio` path, as T3 Code does (§14). The one-shot `codex app-server` client in `usage.rs` (ADR 0017: `model/list`, `account/rateLimits/read`, `account/usage/read`) moves onto the engine in P1. Process cleanup is in `wire.rs` (§8).
+
+Protocol types are hand-written `serde` structs for the methods Orkivo uses, with unknown fields ignored and unknown notifications logged at debug level and dropped. They are not generated from the whole schema (110 client methods for Codex 0.177.4).
+
+## 4. Wire protocols
+
+### 4.1 Codex: `codex app-server`
+
+Start: `<confirmed codex> app-server` with `CODEX_HOME=<account folder>` (or unset for the default login), cwd = Orkivo's data dir. The fingerprint is re-checked as today (ADR 0005).
+
+Handshake (verified in the spike):
+```json
+-> {"id":1,"method":"initialize","params":{"clientInfo":{"name":"orkivo","title":"Orkivo","version":"<v>"},"capabilities":{"experimentalApi":true,"optOutNotificationMethods":["turn/diff/updated"]}}}
+<- {"id":1,"result":{"userAgent":"…","codexHome":"/Users/…/.codex","platformFamily":"unix","platformOs":"macos"}}
+-> {"method":"initialized"}
+-> {"id":2,"method":"account/read","params":{}}
+<- {"id":2,"result":{"account":{"type":"chatgpt","planType":"prolite",…},"requiresOpenaiAuth":true}}
+```
+`experimentalApi: true` is required for background terminals (§6.6).
+
+Thread and turn:
+```json
+-> {"id":3,"method":"thread/start","params":{"cwd":"<chat folder>","model":"<model>"}}
+<- {"id":3,"result":{"thread":{"id":"<threadId>",…}}}
+-> {"id":4,"method":"turn/start","params":{"threadId":"…","input":[{"type":"text","text":"…"}],"cwd":"…","approvalPolicy":"untrusted","approvalsReviewer":"user","sandboxPolicy":{"type":"readOnly"},"effort":"low","summary":"auto"}}
+<- {"id":4,"result":{"turn":{"id":"<turnId>","status":"inProgress"}}}
+<- {"method":"turn/started",…} … {"method":"item/agentMessage/delta","params":{"delta":"…"}} … {"method":"turn/completed","params":{"turn":{"status":"completed|interrupted|failed"}}}
+```
+The `turn/start` response only acknowledges the turn. The turn ends with `turn/completed`.
+
+Approval (server → client request, answered with the same `id`):
+```json
+<- {"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"…","turnId":"…","itemId":"…","command":"…","reason":null,"availableDecisions":[…]}}
+-> {"id":7,"result":{"decision":"accept|acceptForSession|decline|cancel"}}
+```
+`decline` lets the turn continue and Codex explains; `cancel` ends the turn (spike, §13).
+
+### 4.2 Claude Code: stream-json with the control protocol
+
+Start (the argv the Agent SDK uses, tapped in the spike, without its hooks):
+```
+<confirmed claude> --output-format stream-json --verbose --input-format stream-json
+  --permission-prompt-tool=stdio --setting-sources=user,project,local
+  --permission-mode=<mode> --include-partial-messages
+  [--allow-dangerously-skip-permissions]   (only when full-access is allowed)
+  [--model <m>] [--effort <level>] [--resume <session_id> [--fork-session]]
+  [--resume-session-at <message uuid>]   (used by the Agent SDK, not in `claude --help`)
+  [--add-dir <dir>]… [--append-system-prompt <render hint>] [--mcp-config … --strict-mcp-config]
+```
+Env: `CLAUDE_CONFIG_DIR=<account folder>` (or unset), with `CLAUDECODE`, `CLAUDE_CODE_SESSION_ID` and `CLAUDE_CODE_ENTRYPOINT` removed so a Claude Code that launched Orkivo does not leak into the child (T3 Code does the same in `ClaudeHome.ts`).
+
+Control messages (client → CLI), correlated by `request_id`:
+```json
+-> {"type":"control_request","request_id":"o-1","request":{"subtype":"initialize","hooks":{}}}
+<- {"type":"control_response","response":{"subtype":"success","request_id":"o-1","response":{"account":{"subscriptionType":"Claude Pro","apiProvider":"firstParty",…},"models":[…],"commands":[…],"current_permission_mode":"default","claude_code_version":"2.1.332"}}}
+```
+Subtypes used: `initialize`, `interrupt`, `set_permission_mode {mode}`, `set_model {model}`, `apply_flag_settings {settings}` (effort, fast), `stop_task {task_id}`, `rewind_files {user_message_id, dry_run}`, `mcp_status`, `mcp_reconnect {serverName}`, `mcp_toggle {serverName, enabled}`, `rename_session {title, session_id}`, `get_context_usage`.
+
+User message:
+```json
+-> {"type":"user","message":{"role":"user","content":"…"},"parent_tool_use_id":null}
+```
+Content may be an array of blocks for images and attachments.
+
+Permission (CLI → client request), answered with the Agent SDK's documented `PermissionResult`:
+```json
+<- {"type":"control_request","request_id":"r9","request":{"subtype":"can_use_tool","tool_name":"Write","input":{…},"permission_suggestions":[…],"tool_use_id":"…"}}
+-> {"type":"control_response","response":{"subtype":"success","request_id":"r9","response":{"behavior":"allow","updatedInput":{…},"updatedPermissions":[…]}}}
+-> {"type":"control_response","response":{"subtype":"success","request_id":"r9","response":{"behavior":"deny","message":"The user declined this action in Orkivo.","interrupt":false}}}
+```
+Other CLI → client requests: `elicitation` (MCP form), `hook_callback` (only if Orkivo registers hooks; it does not), `mcp_message` (SDK MCP servers; not used). Anything else is answered with `{"subtype":"error"}`.
+
+Output lines handled: `system` (`init`, `status`, `compact_boundary`, `api_retry`, `task_started`, `task_progress`, `task_notification`), `stream_event` (`content_block_delta` with `text_delta` / `thinking_delta`), `assistant` (`tool_use`), `user` (`tool_result`), `rate_limit_event`, `result`.
+
+**Risk (accepted 2026-12-14):** `--permission-prompt-tool=stdio` and `control_request` are what the Agent SDK speaks, not a documented CLI interface. Orkivo follows T3 Code and uses them; replay fixtures and the drift check (§11) catch changes, and the version policy (§14) bounds what is supported.
+
+## 5. Runtime modes
+
+The chat stores `runtimeMode` and `interactionMode`. Changing them mid-chat applies to the next turn (Codex) or at once through `set_permission_mode` (Claude).
+
+| Orkivo mode | Codex `turn/start` | Claude permission mode |
+|---|---|---|
+| Ask first (`approval-required`, default) | `approvalPolicy:"untrusted"`, `sandboxPolicy:{type:"readOnly"}`, `approvalsReviewer:"user"` | `default` |
+| Accept edits (`auto-accept-edits`) | `approvalPolicy:"on-request"`, `sandboxPolicy:{type:"workspaceWrite"}` | `acceptEdits` |
+| Auto (`auto`) | `approvalPolicy:"on-request"`, `approvalsReviewer:"auto_review"`, `workspaceWrite` | `auto` |
+| Full access (`full-access`) | granular `approvalPolicy` (`mcp_elicitations:true`, rest `false`), `sandboxPolicy:{type:"dangerFullAccess"}` | `bypassPermissions` (needs `--allow-dangerously-skip-permissions`) |
+| Plan (interaction mode) | `collaborationMode:{mode:"plan",settings:{model,reasoning_effort}}` | `plan`; approving `ExitPlanMode` restores the previous mode |
+
+Full access is off by default and needs an explicit confirmation per chat. Orkivo always sends a mode: the spike showed both CLIs otherwise follow the user's own settings (for example `defaultMode: auto` in `~/.claude/settings.json`).
+
+## 6. Feature map
+
+Status column: ✅ verified in the 2026-12-14 spikes, ◻ from the protocol and T3 Code but not yet run, ✗ not supported by that CLI.
+
+### 6.1 Session, sign-in and models
+
+| Feature | Codex | Claude Code | |
+|---|---|---|---|
+| Existing sign-in detected, no credential read | `account/read` | `initialize` → `account` | ✅ both |
+| Plan / quota | `account/rateLimits/read`, `account/rateLimits/updated` | `rate_limit_event`, `get_context_usage` | ✅ both |
+| Sign in | `account/login/start` → browser, `account/login/completed`, `account/login/cancel` | `claude auth login` on a PTY (ADR 0021, unchanged) | ◻ / ✅ (existing) |
+| Sign out | `account/logout` | `claude auth logout` | ◻ |
+| Models and effort | `model/list`; `model`, `effort` on `turn/start` | `initialize.models`; `set_model`; `apply_flag_settings` | ◻ |
+| Slash commands / skills | `skills/list` | `initialize.commands` | ◻ |
+
+### 6.2 Turns
+
+| Feature | Codex | Claude Code | |
+|---|---|---|---|
+| Send and stream | `turn/start`, `item/agentMessage/delta` | `user` line, `text_delta` | ✅ both |
+| Reasoning display | `item/reasoning/summaryTextDelta` | `thinking_delta` | ◻ |
+| Steer (message while a turn runs) | `turn/steer {threadId, expectedTurnId, input}` | another `user` line (queued; `promptQueueing`) | ◻ |
+| Interrupt | `turn/interrupt {threadId, turnId}` → `status:"interrupted"` | `interrupt` → `result` `error_during_execution` | ✅ both (Codex 300 ms, Claude 59 ms mid-stream) |
+| Token usage | `thread/tokenUsage/updated` | `result.usage`, `total_cost_usd` | ✅ both |
+| Plan / todo updates | `turn/plan/updated` | `TodoWrite` tool input | ◻ |
+| Images in prompt | `input` items | content blocks | ◻ |
+
+### 6.3 Approvals and questions
+
+| Feature | Codex | Claude Code | |
+|---|---|---|---|
+| Command / edit approval | `item/commandExecution/requestApproval`, `item/fileChange/requestApproval` (+ legacy `execCommandApproval`, `applyPatchApproval`) | `can_use_tool` | ✅ both |
+| Allow once / for session / deny / stop turn | `accept` / `acceptForSession` / `decline` / `cancel` | `allow` / `allow` + `updatedPermissions` from `permission_suggestions` / `deny` / `deny` + `interrupt:true` | ✅ allow, deny |
+| Extra permissions (network, paths) | `item/permissions/requestApproval` → `{permissions, scope}` | in `can_use_tool` (`blocked_path`) | ◻ |
+| Questions from the agent | `item/tool/requestUserInput {questions}` → `{answers}` | `AskUserQuestion` via `can_use_tool` → `updatedInput.answers` (as today) | ◻ / ✅ (existing) |
+| MCP form (elicitation) | `mcpServer/elicitation/request` → `{action, content}` | `elicitation` control request | ◻ |
+
+UI rule (from T3 Code): one pending request per item; a request still open when the turn ends is resolved as `cancel`; Stop, closing the chat or quitting answers every open request with deny / `cancel` first.
+
+### 6.4 Threads and history
+
+| Feature | Codex | Claude Code | |
+|---|---|---|---|
+| Resume | `thread/resume {threadId}` | `--resume <id>` | ✅ Codex; Claude in production since ADR 0020 |
+| Fork | `thread/fork {threadId, lastTurnId?}` | `--resume <id> --fork-session` | ◻ |
+| Revert to a message | `thread/revert {threadId, beforeTurnId}` | `rewind_files {user_message_id}` + `--resume-session-at` | ◻ |
+| Compact | `thread/compact/start`, `thread/compacted` | `/compact` as a user message, `compact_boundary` | ◻ |
+| Rename | `thread/name/set` | `rename_session` | ◻ |
+| Archive | `thread/archive` | Orkivo-side only | ◻ |
+| History page | `thread/read`, `thread/turns/list` | Orkivo's chat file | ◻ |
+
+### 6.5 MCP
+
+| Feature | Codex | Claude Code | |
+|---|---|---|---|
+| Status | `mcpServerStatus/list`, `mcpServer/startupStatus/updated` | `mcp_status`, `system/init.mcp_servers` | ◻ |
+| Reconnect / toggle | `config/mcpServer/reload` | `mcp_reconnect`, `mcp_toggle` | ◻ |
+| MCP on / off per chat (ADR 0020) | not available | `--strict-mcp-config` (as today) | existing |
+
+### 6.6 Background terminals and tasks
+
+| Feature | Codex | Claude Code | |
+|---|---|---|---|
+| Start | the agent runs a command that keeps running (`item/commandExecution/*`, `terminalInteraction`) | `Bash` with `run_in_background`, `Task` subagents → `system/task_started` | ✅ Claude start seen |
+| List | `thread/backgroundTerminals/list {threadId}` → `{data, nextCursor}` (**experimental API**, shipped by decision 2026-12-14) | tracked from `task_started` / `task_progress` / `task_notification` | ◻ |
+| Output | `item/commandExecution/outputDelta`, `process/outputDelta` | `task_progress`, task output file path | ◻ |
+| Terminate one | `thread/backgroundTerminals/terminate {threadId, processId}` → `{terminated}` | `stop_task {task_id}` | ◻ |
+| Terminate all | `thread/backgroundTerminals/clean {threadId}` | `stop_task` for each live task | ◻ |
+
+Turning tasks on for Claude means removing `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` (ADR 0020). The idle reaper then must not end a Claude process that has live tasks, and the chat shows them in a panel with Stop buttons. If a Codex build answers `thread/backgroundTerminals/*` with "method not found", the panel lists only the commands seen in the turn's items and Stop falls back to interrupting the turn.
+
+### 6.7 User shell commands (Codex)
+
+`thread/shellCommand {threadId, command, timeoutMs?}` runs a command the user types in a Codex chat, as Codex's own `!` prompt does (decision 2026-12-14). This is an exception to ARCHITECTURE.md's "no generic shell execution IPC", recorded in ADR 0024, with these limits:
+- only from the chat composer, typed by the user with a leading `!`; never from agent output, links, files or another page;
+- Codex chats only, in the chat's folder; Claude has no such request in stream-json, so Claude chats send `!` text as a normal message;
+- command at most 4 KiB, no control characters; `timeoutMs` at most 10 minutes; output bounded like a turn (2 MiB) and shown as a step;
+- it runs as the user, like a terminal; the composer says so before the first use in a chat;
+- the runtime mode does not apply, because the user ran it.
+
+| Feature | Codex | Claude Code | |
+|---|---|---|---|
+| User shell command | `thread/shellCommand` | ✗ | ◻ |
+
+### 6.8 Not supported in the first version
+
+Review mode (`review/start`), subagent trees beyond showing their steps, realtime, and goals.
+
+## 7. Data model and IPC
+
+### 7.1 Chat file (`<app data>/chats/<id>.json`)
+
+Added fields, all `#[serde(default)]` so existing chats load unchanged:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `runtimeMode` | `"approval-required" \| "auto-accept-edits" \| "auto" \| "full-access"` | default `approval-required` |
+| `interactionMode` | `"default" \| "plan"` | default `default` |
+| `effort` | `string?` | validated against the provider's list |
+| `messages[].turnId` | `string?` | Codex turn id or Claude message uuid, for revert and fork |
+| `messages[].stopped` | `bool` | the turn was interrupted |
+
+Background tasks are not stored; they end with the process.
+
+### 7.2 Commands (all inputs validated: UUID ids, bounded text, enums)
+
+| Command | Change |
+|---|---|
+| `chat_send(id, text, attachments, onEvent)` | unchanged signature; if a turn is running it steers instead |
+| `chat_interrupt(id)` | new; replaces `chat_stop`'s kill with `turn/interrupt` / `interrupt`; the process stays for the next turn |
+| `chat_permission(id, requestId, decision, answers?)` | `decision`: `allowOnce \| allowSession \| deny \| stop`; `requestId` is the engine's id, never the CLI's |
+| `chat_set_mode(id, runtimeMode, interactionMode)` | new; full access needs `confirm: true` |
+| `chat_set_model(id, model, effort?)` | extended with effort |
+| `chat_tasks(id)` / `chat_task_stop(id, taskId?)` | new; no `taskId` = stop all |
+| `chat_fork(id, messageIndex?)`, `chat_revert(id, messageIndex)`, `chat_compact(id)`, `chat_rename(id, title)` | new |
+| `chat_shell(id, command)` | new, Codex chats only, limits in §6.7 |
+| `account_status(provider, accountId?)` | new; starts the engine without a thread and returns sign-in, plan and quota |
+| `account_login_start(provider=codex, accountId?)` / `account_login_cancel` | new for Codex; Claude keeps the PTY sign-in |
+
+### 7.3 Events (`ChatEvent`, streamed on the chat's Channel)
+
+Existing: `Waiting`, `Text`, `Step`, `Permission`. Added: `Reasoning {text}`, `Turn {state: started|completed|interrupted|failed, error?}`, `Permission` gains `options` and `kind` (`command | edit | permissions | question | elicitation`), `Task {id, label, state: running|done|failed|stopped, outputTail?}`, `Usage {input, output, cached, costUsd?}`, `Quota {…}` (also feeds Overview usage), `Plan {steps}`, `Notice {level, text}` for `warning`, `configWarning`, `deprecationNotice`, `api_retry`.
+
+## 8. Process lifecycle and cleanup
+
+- **Codex:** one app-server per Codex account, started on first use, kept while any chat of that account is open or for 5 minutes idle. Threads are unsubscribed (`thread/unsubscribe`) when a chat closes.
+- **Claude:** one process per chat, the same reuse rules as ADR 0020 (at most three idle, five minutes), plus "never reap with live tasks".
+- **Stop order:** answer open requests → interrupt the turn → terminate background terminals / stop tasks → close stdin → wait 2 s → kill the tree.
+- **Process tree (spike and G0 findings):** commands the agent runs leave the CLI's process group, and both CLIs start them in **a session of their own**: Codex every shell command (`sid` = the command's pid, parent = `codex`), Claude its background Bash. After `turn/interrupt`, Codex leaves a running command alive. A session kill (`pty::kill_session`) therefore misses them, and Codex only cleans them up itself when it exits normally. `wire.rs` (built in P0) handles this:
+  - Unix: the engine starts in its own session (`setsid`). Every 2 s, and when `shutdown` starts, it reads the process table (`/proc` on Linux, `proc_listallpids` and `proc_pidinfo` on macOS) and adds the engine's descendants, by parent pid, with their start times to a known set. Drivers also call `Process::track_now()` whenever the CLI reports a tool or task starting (Codex `item/started`, Claude `tool_use` and `task_started`), so tracking does not wait for the timer. Stopping kills every known pid whose start time still matches, everything below it, and the engine's session. A pid that was reused has another start time and is left alone: start times are clock ticks on Linux and microseconds on macOS (an earlier `ps -o lstart` version had whole seconds, so a pid reused within the same second would have matched).
+  - Unix crash recovery: the known set is written to `<app data>/engine-sessions.json` with the engine's pid and start time; Orkivo's `setup` calls `registry::sweep` on a background thread at every start, which kills the recorded tools whose start times match and the engine's session unless its pid was reused. Registering a new engine waits for a running sweep. A tool is recorded from the driver's `track_now()` call; one the CLI never reports is recorded by the next 2 s timer, so only an unreported tool started less than 2 s before a crash is missed.
+  - Windows: the engine is assigned to a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, which ends every child when Orkivo closes the handle or exits. `orkivo-core` depends on `windows-sys` 0.61 for it (MIT or Apache-2.0, already in `Cargo.lock`). A tool that breaks away from the job is not covered; none was seen yet.
+- MCP servers exited by themselves when their stdin closed in the spike (13 servers, macOS); one that ignores EOF is a descendant and is killed.
+- Quitting Orkivo runs the stop order for every engine. After a crash, Windows ends the Job, and on Unix the next start sweeps the registry.
+
+## 9. Security and privacy
+
+- Argument arrays only; executables are the confirmed ones with the fingerprint re-checked (ADR 0005).
+- No credential files are read. Sign-in state comes from `account/read` and `initialize`.
+- Approval requests shown in the UI are bounded (command 4 KiB, diff 256 KiB) and treated as untrusted text.
+- Full access needs a per-chat confirmation, and is shown on the chat header.
+- Logs never include prompts, outputs or account email; `account` is reduced to plan and provider before it reaches the UI.
+- Line cap 4 MiB, reply cap 2 MiB, 200 steps, 30-minute turn limit (as ADR 0020); task output keeps the last 64 KiB per task.
+
+## 10. Phases and gates
+
+Each phase ends with QA, native smoke on macOS, Linux and Windows, and human approval before the next.
+
+| Phase | Scope | Gate |
+|---|---|---|
+| **P0 Foundations** (built 2026-12-14) | `wire.rs` (session, descendant tracking, crash registry swept at app start, Windows Job Object, transcript recorder), `rpc.rs`, `replay.rs`, `version.rs`, `examples/record_transcript.rs` | G0: an agent's `sleep 300` is gone after interrupt, chat close and an Orkivo crash, on all three systems, for both CLIs |
+| **P1 Codex engine** | app-server per account, thread per chat, turns, streaming, approvals, questions, interrupt, resume, models, effort, usage, quota, `!` shell commands; remove `codex exec`; move `usage.rs`'s app-server calls onto the engine; runtime mode picker | G1: replay fixtures pass in CI; native turn, deny, interrupt, resume, shell command on all three systems |
+| **P2 Claude engine** | control protocol on the persistent process: `initialize`, `set_permission_mode`, `set_model`, `apply_flag_settings`, `interrupt` (instead of kill), `can_use_tool` over stdio replacing the MCP helper, plan mode and `ExitPlanMode` | G2: allow, allow for session, deny, question and plan exit work natively on all three systems; `chat_permission.rs` removed |
+| **P3 Background work** | Codex background terminals (experimental API), Claude tasks and `stop_task`, task panel, reaper rule | G3: every started task or terminal is listed and stoppable, and none survives chat close |
+| **P4 Thread operations** | steer, fork, revert, compact, rename, MCP status and reconnect | G4: replay fixtures per operation |
+| **P5 Sign-in in-band** | onboarding and accounts use `account/read` / `initialize`; Codex sign-in through `account/login/start` / `account/login/completed` / `account/login/cancel` instead of `codex login` on a PTY | G5: Codex sign-in, cancel and a pasted-code-free browser flow on all three systems; Claude sign-in unchanged (`claude auth login`) |
+
+Files touched per phase (expected): `crates/orkivo-core/src/engine/*` (new), `cli_chat.rs`, `chat_permission.rs` (P2, maybe removed), `lib.rs` exports, `apps/desktop/src-tauri/src/lib.rs` (commands), `apps/desktop/src/Chats.tsx` and new components for mode picker, approvals, task panel, `usage.rs` (quota source), docs and ADRs.
+
+## 11. Testing
+
+- **Unit:** framing, line cap, id correlation, every `EngineEvent` mapping, mode → parameter tables (§5), decision mapping (§6.3), input validation.
+- **Replay (CI, no CLI, no quota):** transcripts in `crates/orkivo-core/tests/fixtures/engine/{codex,claude}/<scenario>.ndjson`, same shape as T3 Code's (`expect_outbound` / `emit_inbound`). Scenarios: simple, deny, allow, allow-for-session, question, interrupt mid-stream, interrupt during command, steer, resume, fork, revert, compact, background terminal list and terminate, Claude task stop, plan mode exit, MCP elicitation, unauthenticated account.
+- **Recording:** `cargo run -p orkivo-core --example record_transcript -- <out.ndjson> <cli> [args…]` sends JSON lines typed on stdin and records both directions; manual, with approval for quota, at the floor and the newest tested CLI versions (§14); personal data (emails, paths, organization names) replaced before commit.
+- **Schema drift:** `scripts/codex_schema_check` runs `codex app-server generate-json-schema --experimental` and diffs the methods and fields Orkivo uses against `tests/fixtures/engine/codex/schema-<version>.json`. For Claude, a drift check compares the tapped argv and `initialize` response keys.
+- **Native:** macOS, Linux and Windows smoke per phase; browser tests with mocked IPC do not replace them.
+
+## 12. Licensing
+
+- T3 Code is MIT (© 2026 T3 Tools Inc.). Porting its logic to Rust is a derived work: ported modules carry a header naming the source file, and the MIT notice goes into `THIRD_PARTY_LICENSES.md`. Recorded transcripts are Orkivo's own recordings, not copies of T3 Code's fixtures.
+- No Claude Agent SDK code is copied or bundled. The Claude protocol is implemented from the observed wire and the SDK's public `PermissionResult` contract.
+- No Node runtime is bundled.
+
+## 13. Spike evidence (2026-12-14, macOS arm64, codex-cli 0.177.4, Claude Code 2.1.332)
+
+Spike code lived in Orkivo's scratch folder and is not committed.
+
+| Check | Codex app-server | Claude control protocol |
+|---|---|---|
+| Existing sign-in, no credential read | `account/read`: chatgpt, plan prolite | `initialize`: Claude Pro, firstParty |
+| Quota | `account/rateLimits/read` | `rate_limit_event` |
+| Deny | `status:"declined"`, turn continued, no file written | `tool_result is_error`, turn continued, no file written |
+| Allow | command ran | — |
+| Interrupt | `interrupted` in 300 ms while `sleep 30` ran | mid-stream after 42 deltas, `result` in 59 ms |
+| Resume | `thread/resume` returned the thread with 1 turn | `--resume` process started; history not checked without a turn |
+| Leftover processes | `sleep 30` survived interrupt and group kill | background `sleep 30` survived group kill |
+| Process group | clean | clean |
+
+The same checks through ACP adapters (codex-acp 2.14.1, claude-agent-acp 0.117.1) also passed, but needed Node and the Agent SDK, and Codex's deny ended the turn instead of continuing.
+
+### G0 (P0 gate), 2026-12-14, macOS arm64
+
+Unit tests (`cargo test -p orkivo-core engine::`; Unix only, so CI runs them on Linux, and Windows CI only builds the Job Object code) start a fake CLI whose tool sits in its own process group or calls `setsid`, and check that shutdown, drop and a crash plus sweep end it. Native check through `engine::wire` and `engine::rpc` with the real CLIs, the agent running `sleep 300`:
+
+| Engine end | Codex 0.177.4 (approval accepted, then) | Claude Code 2.1.332 (background Bash) |
+|---|---|---|
+| `turn/interrupt`, then `shutdown` | command still alive after interrupt; gone after shutdown | not run (interrupt is P2) |
+| drop (no grace) | gone | gone |
+| crash (engine SIGKILLed, no Drop), then sweep | alive after crash; gone after sweep | alive after crash; gone after sweep |
+
+Version check read `0.177.4` from Codex's `initialize` user agent and `2.1.332` from Claude's `initialize`. Linux and Windows native runs: not run.
+
+## 14. Decisions (human, 2026-12-14)
+
+1. **Claude approvals follow T3 Code:** `--permission-prompt-tool=stdio` and `can_use_tool`. The MCP approval helper is removed in P2.
+2. **Codex background terminals ship** on the experimental API (`experimentalApi: true`), with the fallback in §6.6.
+3. **User shell commands are included** for Codex chats (`thread/shellCommand`), with the limits in §6.7.
+4. **Supported CLI versions are the ones Orkivo supports today.** Orkivo enforces no range yet (ADR 0003); the versions it has been checked with are codex-cli 0.174.0 (ADR 0003, 0008, 0015) and 0.177.4, and Claude Code 2.1.332 and 2.1.337. So:
+   - floor: codex-cli **0.174.0**, Claude Code **2.1.332**; replay fixtures are recorded at the floor and at the newest tested version;
+   - the engine reads the version from `initialize` (Codex `userAgent`, Claude `claude_code_version`); below the floor the chat says which version is needed and offers the update from onboarding (ADR 0021), instead of starting a turn;
+   - newer versions are allowed; a feature whose method or control request is rejected is hidden for that chat (for example background terminals), and the drift check (§11) is run before each Orkivo release.
+5. **Codex sign-in moves to `account/login/start`** in P5.
+
+These change ARCHITECTURE.md (shell command exception) and ADR 0020 / 0021 as listed in ADR 0024.

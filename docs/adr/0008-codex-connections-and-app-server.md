@@ -1,6 +1,6 @@
 # ADR 0008: Multiple Codex connections and the Codex app-server adapter
 
-Status: Proposed (Phase 05 evaluation, pending human review) · Date: 2026-12-06
+Status: Superseded by [ADR 0024](0024-provider-engine.md) (2026-12-14); was Proposed (Phase 05 evaluation) · Date: 2026-12-06
 
 Current profile and installed inventory direction is recorded in [ADR 0013](0013-open-source-provider-profiles.md).
 
