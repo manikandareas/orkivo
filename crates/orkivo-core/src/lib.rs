@@ -33,6 +33,16 @@ pub fn no_window(cmd: &mut std::process::Command) -> &mut std::process::Command 
     cmd
 }
 
+/// `\\?\C:\x` as `C:\x`; any other path is unchanged. Windows canonical paths carry that prefix,
+/// and cmd.exe refuses it: as the current folder it silently works in `C:\Windows` instead, and a
+/// `.cmd` CLI named that way is not found.
+pub(crate) fn plain_path(path: &str) -> &str {
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,
+        _ => path,
+    }
+}
+
 /// Errors carry a stable machine code; messages never include secrets.
 #[derive(Debug)]
 pub enum Error {

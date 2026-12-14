@@ -134,7 +134,7 @@ export function StartWorkspaceSession({ workspace, workspaceOptions, initialChoi
       <DialogContent title="Start session" description={workspaceOptions ? undefined : workspace?.name}>
         <form className="flex flex-col gap-3" onSubmit={submit}>
           {currentDir && (
-            <fieldset className="flex flex-col gap-1 text-sm">
+            <fieldset className="flex min-w-0 flex-col gap-1 text-sm">
               <legend className="mb-1 font-medium">Start in</legend>
               <label className="flex min-w-0 items-center gap-2">
                 <input type="radio" name="start-in" checked={inCurrent} onChange={() => setInCurrent(true)} />

@@ -9,6 +9,7 @@
 
 use crate::chat_permission;
 use crate::inventory::cli_command;
+use crate::plain_path;
 use crate::provider::ProviderKind;
 use crate::storage::{Store, validate_dir};
 use crate::{Error, Result};
@@ -402,19 +403,10 @@ fn recap(messages: &[Message]) -> Option<String> {
     })
 }
 
-/// `\\?\C:\x` as `C:\x`. Windows canonical paths carry that prefix, and cmd.exe (which runs a `.cmd`
-/// CLI) refuses it as the current folder and silently works in `C:\Windows` instead.
-fn plain_dir(path: &str) -> &str {
-    match path.strip_prefix(r"\\?\") {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest,
-        _ => path,
-    }
-}
-
-/// Chats saved before `plain_dir` existed: fix the folder. Claude finds a session by the folder it
+/// Chats saved before `plain_path` existed: fix the folder. Claude finds a session by the folder it
 /// ran in, which changes here, so the next message starts a new one with a recap.
 fn fix_folder(chat: &mut Chat) {
-    let plain = plain_dir(&chat.folder);
+    let plain = plain_path(&chat.folder);
     if plain != chat.folder {
         chat.folder = plain.to_owned();
         if chat.provider == ProviderKind::ClaudeCode {
@@ -445,7 +437,7 @@ pub fn create(
         provider,
         account_id,
         model: check_model(model.trim())?.to_owned(),
-        folder: plain_dir(&folder.to_string_lossy()).to_owned(),
+        folder: plain_path(&folder.to_string_lossy()).to_owned(),
         title: "New chat".into(),
         session: None,
         mcp_off: false,
@@ -1361,9 +1353,9 @@ mod tests {
 
     #[test]
     fn windows_verbatim_folders_become_plain_and_restart_claude_sessions() {
-        assert_eq!(plain_dir(r"\\?\C:\Users\a"), r"C:\Users\a");
+        assert_eq!(plain_path(r"\\?\C:\Users\a"), r"C:\Users\a");
         for same in [r"C:\a", r"\\?\UNC\srv\share", "/home/a"] {
-            assert_eq!(plain_dir(same), same);
+            assert_eq!(plain_path(same), same);
         }
         let mut old = chat(ProviderKind::ClaudeCode, Some("s1"), "");
         fix_folder(&mut old);
