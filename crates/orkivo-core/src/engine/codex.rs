@@ -33,6 +33,8 @@ pub struct Engine {
     /// `None` in replay tests.
     process: Option<wire::Process>,
     routes: Arc<Mutex<HashMap<String, mpsc::Sender<Incoming>>>>,
+    /// Where `account/login/completed` goes while a sign-in waits for it.
+    login: Login,
     /// Threads open in this app-server, with the model each runs.
     loaded: Mutex<HashMap<String, String>>,
     alive: Arc<AtomicBool>,
@@ -40,6 +42,62 @@ pub struct Engine {
 }
 
 type Key = (PathBuf, Option<String>);
+type Login = Arc<Mutex<Option<mpsc::Sender<Value>>>>;
+
+/// What `account/read` says about a login, reduced to what the UI shows (docs §9: no email).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountStatus {
+    pub signed_in: bool,
+    /// `chatgpt`, `apiKey`, … as Codex names the login.
+    pub kind: Option<String>,
+    /// The ChatGPT plan, e.g. `plus`.
+    pub plan: Option<String>,
+}
+
+/// The sign-in running now (one at a time, as for the PTY sign-in): Cancel ends it.
+static SIGN_IN: LazyLock<Mutex<Option<CancellationToken>>> = LazyLock::new(Default::default);
+
+/// Signs a login in through the app-server (docs §6.1, P5): `account/login/start` gives the
+/// browser link, `open` opens it, and `account/login/completed` ends it. No code to paste; Orkivo
+/// never sees the credentials. `home` is the account's `CODEX_HOME`, `None` for Codex's own.
+pub async fn sign_in(
+    store: &Store,
+    home: Option<&str>,
+    timeout: Duration,
+    mut on_line: impl FnMut(String),
+    open: impl FnOnce(&str),
+) -> Result<()> {
+    let cancel = {
+        let mut running = SIGN_IN.lock().unwrap();
+        if running.as_ref().is_some_and(|c| !c.is_cancelled()) {
+            return Err(Error::Busy);
+        }
+        let c = CancellationToken::new();
+        *running = Some(c.clone());
+        c
+    };
+    on_line("Starting Codex".into());
+    let result = async {
+        let e = engine(store, home).await?;
+        e.sign_in(&cancel, timeout, &mut on_line, open).await
+    }
+    .await;
+    SIGN_IN.lock().unwrap().take();
+    result
+}
+
+/// Cancels the running Codex sign-in, if any.
+pub fn cancel_sign_in() {
+    if let Some(c) = SIGN_IN.lock().unwrap().as_ref() {
+        c.cancel();
+    }
+}
+
+/// Whether the login is signed in, from the app-server's `account/read`.
+pub async fn account_status(store: &Store, home: Option<&str>) -> Result<AccountStatus> {
+    engine(store, home).await?.account().await
+}
 
 static ENGINES: LazyLock<tokio::sync::Mutex<HashMap<Key, Arc<Engine>>>> =
     LazyLock::new(Default::default);
@@ -177,11 +235,19 @@ impl Engine {
         let (rpc, incoming) = Rpc::start(out, inbound);
         let routes: Arc<Mutex<HashMap<String, mpsc::Sender<Incoming>>>> = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
-        tokio::spawn(route(incoming, routes.clone(), rpc.clone(), alive.clone()));
+        let login = Login::default();
+        tokio::spawn(route(
+            incoming,
+            routes.clone(),
+            login.clone(),
+            rpc.clone(),
+            alive.clone(),
+        ));
         Engine {
             rpc,
             process,
             routes,
+            login,
             loaded: Mutex::default(),
             alive,
             used: Mutex::new(Instant::now()),
@@ -220,6 +286,68 @@ impl Engine {
     ) -> std::result::Result<Value, RpcError> {
         self.touch();
         self.rpc.request(method, params, timeout).await
+    }
+
+    pub(crate) async fn account(&self) -> Result<AccountStatus> {
+        let read = self.request("account/read", json!({}), CALL).await?;
+        let a = &read["account"];
+        let text = |v: &Value| v.as_str().map(|s| s.chars().take(40).collect::<String>());
+        Ok(AccountStatus {
+            signed_in: a.is_object(),
+            kind: text(&a["type"]),
+            plan: text(&a["planType"]),
+        })
+    }
+
+    pub(crate) async fn sign_in(
+        &self,
+        cancel: &CancellationToken,
+        timeout: Duration,
+        on_line: &mut impl FnMut(String),
+        open: impl FnOnce(&str),
+    ) -> Result<()> {
+        let (tx, mut done) = mpsc::channel(4);
+        *self.login.lock().unwrap() = Some(tx);
+        let outcome = async {
+            let started = self
+                .request("account/login/start", json!({"type": "chatgpt"}), CALL)
+                .await?;
+            let (Some(url), Some(id)) = (started["authUrl"].as_str(), started["loginId"].as_str())
+            else {
+                return Err(Error::Io("Codex did not start a sign-in.".into()));
+            };
+            on_line(format!("Sign in in your browser: {url}"));
+            open(url);
+            let limit = tokio::time::sleep(timeout);
+            tokio::pin!(limit);
+            loop {
+                tokio::select! {
+                    Some(p) = done.recv() => {
+                        // A completion without an id answers the only sign-in that runs.
+                        if p["loginId"].as_str().is_some_and(|l| l != id) {
+                            continue;
+                        }
+                        return match p["success"].as_bool() {
+                            Some(true) => Ok(()),
+                            _ => Err(Error::Io(
+                                p["error"].as_str().unwrap_or("The sign-in did not finish.").chars().take(500).collect(),
+                            )),
+                        };
+                    }
+                    () = cancel.cancelled() => {
+                        let _ = self.request("account/login/cancel", json!({"loginId": id}), STOP_CALL).await;
+                        return Err(Error::Io("Sign-in cancelled.".into()));
+                    }
+                    () = &mut limit => {
+                        let _ = self.request("account/login/cancel", json!({"loginId": id}), STOP_CALL).await;
+                        return Err(Error::Io("The sign-in took too long and was cancelled.".into()));
+                    }
+                }
+            }
+        }
+        .await;
+        self.login.lock().unwrap().take();
+        outcome
     }
 
     async fn set_name(&self, thread: &str, name: &str) -> Result<()> {
@@ -887,6 +1015,7 @@ impl Drop for Route {
 async fn route(
     mut incoming: mpsc::Receiver<Incoming>,
     routes: Arc<Mutex<HashMap<String, mpsc::Sender<Incoming>>>>,
+    login: Login,
     rpc: Rpc,
     alive: Arc<AtomicBool>,
 ) {
@@ -894,6 +1023,15 @@ async fn route(
         let params = match &msg {
             Incoming::Notification { params, .. } | Incoming::Request { params, .. } => params,
         };
+        if let Incoming::Notification { method, params } = &msg
+            && method == "account/login/completed"
+        {
+            let waiting = login.lock().unwrap().clone();
+            if let Some(tx) = waiting {
+                let _ = tx.send(params.clone()).await;
+            }
+            continue;
+        }
         let to = params
             .get("threadId")
             .and_then(Value::as_str)
@@ -1351,6 +1489,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sign_in_opens_the_link_and_ends_with_codex_report_or_cancel() {
+        let (e, server) = engine(include_str!(
+            "../../tests/fixtures/engine/codex/login.ndjson"
+        ));
+        let signed_out = AccountStatus {
+            signed_in: false,
+            kind: None,
+            plan: None,
+        };
+        assert_eq!(e.account().await.unwrap(), signed_out);
+        let long = Duration::from_secs(60);
+        let none = CancellationToken::new();
+        let mut lines = Vec::new();
+        let mut opened = Vec::new();
+        e.sign_in(&none, long, &mut |l| lines.push(l), |u| {
+            opened.push(u.to_owned())
+        })
+        .await
+        .unwrap();
+        assert_eq!(opened, ["https://auth.openai.com/oauth/authorize?state=s1"]);
+        assert!(lines[0].contains("https://auth.openai.com/oauth/authorize?state=s1"));
+        // The status keeps no email.
+        assert_eq!(
+            e.account().await.unwrap(),
+            AccountStatus {
+                signed_in: true,
+                kind: Some("chatgpt".into()),
+                plan: Some("plus".into())
+            }
+        );
+        let denied = e
+            .sign_in(&none, long, &mut |_| {}, |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(denied.to_string(), "Login was denied.");
+        // Cancel asks Codex to stop waiting for the browser.
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let cancelled = e
+            .sign_in(&cancel, long, &mut |_| {}, |_| stop.cancel())
+            .await
+            .unwrap_err();
+        assert_eq!(cancelled.to_string(), "Sign-in cancelled.");
+        server.finish().await;
+    }
+
+    #[tokio::test]
     async fn a_codex_older_than_the_floor_is_refused() {
         let (e, _server) = engine(concat!(
             r#"{"type":"expect_outbound","frame":{"id":1,"method":"initialize","params":"<any>"}}"#,
@@ -1613,6 +1798,45 @@ mod tests {
             .await
             .unwrap();
         e.mcp_servers().await.unwrap();
+    }
+
+    /// G5 with the real Codex CLI, no quota: a fresh login folder is signed out, sign-in gives a
+    /// browser link on OpenAI's site, and Cancel ends it. Run by hand:
+    /// `ORKIVO_NATIVE_CODEX=$(which codex) cargo test -p orkivo-core native_codex_sign_in_cancel -- --ignored`
+    #[tokio::test]
+    #[ignore = "runs the real Codex CLI"]
+    async fn native_codex_sign_in_cancel() {
+        let program =
+            PathBuf::from(std::env::var("ORKIVO_NATIVE_CODEX").expect("ORKIVO_NATIVE_CODEX"));
+        let home = tempfile::tempdir().unwrap();
+        let e = Engine::start(program, home.path().to_str()).await.unwrap();
+        assert!(
+            !e.account().await.unwrap().signed_in,
+            "a new folder has no login"
+        );
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let mut link = String::new();
+        let r = e
+            .sign_in(&cancel, Duration::from_secs(60), &mut |_| {}, |url| {
+                link = url.to_owned();
+                stop.cancel();
+            })
+            .await;
+        assert_eq!(r.unwrap_err().to_string(), "Sign-in cancelled.");
+        let host = link
+            .strip_prefix("https://")
+            .and_then(|r| r.split('/').next());
+        assert!(host.is_some_and(|h| h.ends_with("openai.com")), "{link}");
+        // Another sign-in can start after a cancel.
+        let again = CancellationToken::new();
+        let stop = again.clone();
+        let r = e
+            .sign_in(&again, Duration::from_secs(60), &mut |_| {}, |_| {
+                stop.cancel()
+            })
+            .await;
+        assert_eq!(r.unwrap_err().to_string(), "Sign-in cancelled.");
     }
 
     #[test]

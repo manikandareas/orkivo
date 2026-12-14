@@ -74,6 +74,8 @@ export interface ChatStep { kind: "read" | "edit" | "search" | "web" | "command"
 export interface ChatWait { startMs: number; modelMs: number; mcp: string[]; retries: number; reason: string | null }
 /** How much a chat's agent may do without asking (ADR 0024); Codex chats follow it. */
 export type RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
+/** Whether a login is signed in (no email: Orkivo shows only the kind of login and the plan). */
+export interface AccountStatus { signedIn: boolean; kind: string | null; plan: string | null }
 /** A command or task still running for a chat; `id` stops it. */
 export type ChatTask = { id: string; label: string };
 /** Tokens one reply used (Codex reports them). */
@@ -435,6 +437,8 @@ export const api = {
     return invoke<void>("provider_login", { kind, accountId, onLine: ch });
   },
   providerLoginInput: (kind: ProviderKind, text: string) => invoke<void>("provider_login_input", { kind, text }),
+  /** A Codex login's sign-in state from its app-server; `accountId` null = Codex's own login. */
+  accountStatus: (accountId: string | null) => invoke<AccountStatus>("account_status", { accountId }),
   /** Opens a provider sign-in link (https, provider site only) in the default browser. */
   openLink: (url: string) => invoke<void>("open_link", { url }),
   openSignInPage: (url: string) => invoke<void>("open_sign_in_page", { url }),

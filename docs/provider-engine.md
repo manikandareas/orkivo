@@ -6,7 +6,7 @@ title: Provider engine
 
 # Provider engine (Codex app-server and Claude Code control protocol)
 
-Status: **Accepted** plan (human, 2026-12-14), see [ADR 0024](adr/0024-provider-engine.md). P0 to P4 are built (§10); P5 is not. Decisions on the open questions are in §14.
+Status: **Accepted** plan (human, 2026-12-14), see [ADR 0024](adr/0024-provider-engine.md). P0 to P5 are built (§10); each phase is checked natively on macOS only so far. Decisions on the open questions are in §14.
 
 This document describes how Orkivo talks to Codex and Claude Code the way [T3 Code](https://github.com/pingdotgg/t3code) (MIT) does, rewritten in Rust inside `orkivo-core`, so that the CLIs' own features keep working in Orkivo: permission modes, approvals, interrupt, steering, background terminals and tasks, resume, fork, revert, compact, models, usage and sign-in state.
 
@@ -162,7 +162,7 @@ Status column: ✅ verified in the 2026-12-14 spikes, ◻ from the protocol and 
 |---|---|---|---|
 | Existing sign-in detected, no credential read | `account/read` | `initialize` → `account` | ✅ both |
 | Plan / quota | `account/rateLimits/read`, `account/rateLimits/updated` | `rate_limit_event`, `get_context_usage` | ✅ both |
-| Sign in | `account/login/start` → browser, `account/login/completed`, `account/login/cancel` | `claude auth login` on a PTY (ADR 0021, unchanged) | ◻ / ✅ (existing) |
+| Sign in | `account/login/start {type:"chatgpt"}` → `{authUrl, loginId}`; Orkivo opens `authUrl` (checked against the sign-in sites), then `account/login/completed {loginId, success, error}`; Cancel sends `account/login/cancel {loginId}` | `claude auth login` on a PTY (ADR 0021, unchanged) | ✅ Codex (built; cancel native, full browser sign-in not yet) / ✅ (existing) |
 | Sign out | `account/logout` | `claude auth logout` | ◻ |
 | Models and effort | `model/list` (`supportedReasoningEfforts`, `defaultReasoningEffort`); `model`, `effort` on `turn/start` | `initialize.models` (`supportedEffortLevels`); `--model`, `--effort` on a new process with `--resume` (built) | ✅ Codex, Claude `--effort` |
 | Slash commands / skills | `skills/list` | `initialize.commands` | ◻ |
@@ -259,8 +259,8 @@ Background tasks are not stored; they end with the process.
 | `chat_tasks(id)` / `chat_task_stop(id, taskId?)` | built; no `taskId` = stop all; a Claude task id must be one Claude listed |
 | `chat_delete(id)` | built: ends the chat's Codex terminals (`clean`) and its waiting Claude process with its tasks before the record is removed |
 | `chat_fork(id, index)`, `chat_revert(id, index)` → `{chat, filesRestored}`, `chat_compact(id, onEvent)`, `chat_rename(id, title)`, `chat_mcp_status(id)` → servers or null, `chat_mcp_reconnect(id, name)` | built. `index` is a reply; revert removes the later messages. Without provider ids (older chats; Claude before a compaction) the next message starts a new session with a recap. Codex refuses a cut inside a steered turn. Revert and fork are refused while a reply runs |
-| `account_status(provider, accountId?)` | new; starts the engine without a thread and returns sign-in, plan and quota |
-| `account_login_start(provider=codex, accountId?)` / `account_login_cancel` | new for Codex; Claude keeps the PTY sign-in |
+| `account_status(accountId?)` | built for Codex: starts the account's app-server and returns `{signedIn, kind, plan}` from `account/read` (no email). The Accounts page shows it per Codex account. Claude: not built (its `initialize` needs a whole Claude process per account) |
+| `provider_login(kind, accountId?, onLine)` / `setup_cancel(kind)` | unchanged commands: for Codex they now run the in-band sign-in above instead of `codex login`; the sign-in panel shows no code field for Codex. Claude keeps the PTY sign-in |
 
 ### 7.3 Events (`ChatEvent`, streamed on the chat's Channel)
 
@@ -298,7 +298,7 @@ Each phase ends with QA, native smoke on macOS, Linux and Windows, and human app
 | **P2 Claude engine** (built 2026-12-14, `engine/claude.rs`) | control protocol on the persistent process: `initialize`, `set_permission_mode`, `interrupt` (instead of kill); model and effort by restart with `--resume` (§4.2), `can_use_tool` over stdio replacing the MCP helper, plan mode and `ExitPlanMode` | G2: allow, allow for session, deny, question and plan exit work natively on all three systems; `chat_permission.rs` removed |
 | **P3 Background work** (built 2026-12-14) | Codex background terminals (experimental API), Claude tasks and `stop_task`, task panel, reaper rule | G3: every started task or terminal is listed and stoppable, and none survives chat close |
 | **P4 Thread operations** (built 2026-12-14) | steer, fork, revert, compact, rename, MCP status and reconnect | G4: replay fixtures per operation |
-| **P5 Sign-in in-band** | onboarding and accounts use `account/read` / `initialize`; Codex sign-in through `account/login/start` / `account/login/completed` / `account/login/cancel` instead of `codex login` on a PTY | G5: Codex sign-in, cancel and a pasted-code-free browser flow on all three systems; Claude sign-in unchanged (`claude auth login`) |
+| **P5 Sign-in in-band** (built 2026-12-15) | onboarding and accounts use `account/read` / `initialize`; Codex sign-in through `account/login/start` / `account/login/completed` / `account/login/cancel` instead of `codex login` on a PTY | G5: Codex sign-in, cancel and a pasted-code-free browser flow on all three systems; Claude sign-in unchanged (`claude auth login`) |
 
 Files touched per phase (expected): `crates/orkivo-core/src/engine/*` (new), `cli_chat.rs`, `chat_permission.rs` (P2, maybe removed), `lib.rs` exports, `apps/desktop/src-tauri/src/lib.rs` (commands), `apps/desktop/src/Chats.tsx` and new components for mode picker, approvals, task panel, `usage.rs` (quota source), docs and ADRs.
 
@@ -360,6 +360,10 @@ Spike (quota approved), Claude Code 2.1.332 with `haiku` and codex-cli 0.177.4: 
 ### G4, 2026-12-14, macOS arm64
 
 Decisions (human, 2026-12-14): all of P4 in one batch; revert restores Claude's file changes too (Codex: conversation only); a message sent while a reply runs joins it. Spike (quota approved), Claude Code 2.1.332 with `haiku` and codex-cli 0.177.4: the frames in §6.2, §6.4 and §6.5 were seen as listed. Claude's streamed message uuids are the session transcript's; `rewind_files` restored `a.txt` in the running process and answered "No file checkpoint found" after a restart; a truncating fork resumed at the right reply; it failed with "No message found" after a `/compact`, which is why Orkivo falls back to a recap there. File checkpoints need `CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING=true`, set on every Claude process. Replay tests (in CI): `codex/thread_ops.ndjson` (resume, steer, compact, fork, revert, name, MCP status and reload), `claude/steer_compact.ndjson` (queued message, uuids, `/compact`), a scripted Claude for `rename_session`, `mcp_status`, `mcp_reconnect` and `rewind_files` through a waiting process, and `cli_chat` tests for revert and fork (ids, recap fallback, compaction, steered Codex turns). UI: Fork and Go back on replies, a send button to the running reply, Compact, MCP status with Reconnect, Rename on the chat tab. Native through Orkivo's code (ignored by default, use quota): `native_claude_thread_ops` (Claude Code 2.1.332, `haiku`): a queued message answered after the running reply, `rewind_files` restoring `a.txt` from "two" to "one", a fork resumed at the first reply (it remembered "done1", new session id), and `/compact`, passed in 21.5 s; `native_codex_thread_ops` (codex-cli 0.177.4): steer, fork before the second turn (remembered "one"), revert before the steered turn (remembered "two"), compaction, rename and MCP status, passed in 36.3 s. Linux and Windows native: not run.
+
+### G5, 2026-12-15, macOS arm64
+
+Replay (`codex/login.ndjson`, in CI): `account/read` signed out and in (the email is dropped), a sign-in that opens the link and ends on its own `account/login/completed` (another login's completion is ignored), a denied sign-in, and Cancel sending `account/login/cancel`. UI tests: a Codex account shows "not signed in" / "signed in · plus", and its sign-in panel has the link but no code field. Native, no quota (`native_codex_sign_in_cancel`, codex-cli 0.177.4, a new `CODEX_HOME`): signed out, the link is on `auth.openai.com`, Cancel ends it twice in a row; passed in 1.1 s. Full browser sign-in (by the human, 2026-12-15): a Codex account signed in through the browser without a code and the Accounts page showed "signed in · prolite". **Not run:** Linux and Windows.
 
 ## 14. Decisions (human, 2026-12-14)
 

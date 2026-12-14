@@ -63,6 +63,7 @@ let updateError: unknown;
 let usageSnapshots: UsageSnapshot[];
 let usageError: unknown;
 let chatTasks: { id: string; label: string }[];
+let codexSignedIn = false;
 // The running reply's events, for a message sent to it (chat_steer).
 let steerTo: ((e: unknown) => void) | null = null;
 const profile = { id: "p1", providerKind: "claudeCode", label: "Claude Code", executablePath: "/real/claude", createdAt: "", updatedAt: "" } as ConnectionProfile;
@@ -89,6 +90,7 @@ const cliGoneError = { code: "EXECUTABLE_UNTRUSTED", message: "/old/claude: cann
 beforeEach(() => {
   documentsDir = null;
   chatTasks = [];
+  codexSignedIn = false;
   sessionStorage.clear();
   localStorage.setItem("orkivo.mode", "developer");
   localStorage.setItem("orkivo.onboarding", "done");
@@ -291,7 +293,14 @@ beforeEach(() => {
         const { provider, name, configDir } = args as { provider: string; name: string; configDir: string | null };
         return { id: "new1", providerKind: provider, name, configDir: configDir ?? `/data/${name}`, model: null, isDefault: false };
       }
+      case "account_status":
+        return { signedIn: codexSignedIn, kind: codexSignedIn ? "chatgpt" : null, plan: codexSignedIn ? "plus" : null };
       case "provider_login": {
+        // Codex signs in through its app-server: Orkivo opens the page, Codex reports the end.
+        if ((args as { kind: string }).kind === "codex") {
+          (args as { onLine: { onmessage: (line: string) => void } }).onLine.onmessage("Sign in in your browser: https://auth.openai.com/oauth/authorize?state=t");
+          return new Promise((resolve) => setTimeout(() => { codexSignedIn = true; resolve(null); }, 300));
+        }
         // The CLI prints its sign-in link, then finishes once the browser page was opened.
         (args as { onLine: { onmessage: (line: string) => void } }).onLine.onmessage("Opening https://claude.ai/oauth/authorize?state=t in your browser");
         return new Promise((resolve) => {
@@ -1261,6 +1270,21 @@ test("Accounts: adds, sets model and removes accounts", async () => {
   await waitFor(() => expect(calls).toContainEqual({ cmd: "remove_account", args: { id: "a1" } }));
 });
 
+test("Accounts: a Codex login shows whether it is signed in, and signs in without a code", async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  await openSettings("Accounts");
+  const codex = await screen.findByRole("list", { name: "Codex CLI accounts" });
+  expect(await within(codex).findByText("not signed in")).toBeVisible();
+  await user.click(within(codex).getByRole("button", { name: /Sign in/ }));
+  const panel = await screen.findByRole("region", { name: "Sign in to cx" });
+  expect(calls.find((c) => c.cmd === "provider_login")?.args).toMatchObject({ kind: "codex", accountId: "c1" });
+  expect(within(panel).getByRole("button", { name: /Open sign-in page/ })).toBeVisible();
+  expect(within(panel).queryByRole("textbox", { name: "Sign-in code" })).toBeNull();
+  expect(await screen.findByText("Signed in to cx.")).toBeVisible();
+  expect(await within(codex).findByText("signed in · plus")).toBeVisible();
+});
+
 test("Plugins: installed, details and searchable catalog per provider account", async () => {
   const user = userEvent.setup();
   render(<App />);
@@ -1740,6 +1764,22 @@ test("Chats: a message joins the running reply; replies can be forked or gone ba
   await user.clear(name);
   await user.type(name, "Budget review{Enter}");
   expect(calls.find((c) => c.cmd === "chat_rename")?.args).toEqual({ id: "c1", title: "Budget review" });
+});
+
+test("Chats: an account added in Settings can be picked when Chats is shown again", async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  const nav = within(screen.getByRole("navigation", { name: "Main" }));
+  await user.click(nav.getByRole("button", { name: "Chats" }));
+  await user.click(await screen.findByRole("button", { name: /^Model and account/ }));
+  expect(await screen.findByRole("menuitemradio", { name: "Codex - cx" })).toBeVisible();
+  expect(screen.queryByRole("menuitemradio", { name: "Codex - Manik-codex" })).toBeNull();
+  await user.keyboard("{Escape}");
+  accounts = [...accounts, { id: "c2", providerKind: "codex", name: "Manik-codex", configDir: "/home/u/codex-m", model: null, isDefault: false }];
+  await openSettings("Accounts");
+  await user.click(nav.getByRole("button", { name: "Chats" }));
+  await user.click(await screen.findByRole("button", { name: /^Model and account/ }));
+  expect(await screen.findByRole("menuitemradio", { name: "Codex - Manik-codex" })).toBeVisible();
 });
 
 test("Chats: commands the AI left running show as Tasks, each with Stop", async () => {

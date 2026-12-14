@@ -20,9 +20,10 @@ type Pending = ChatMsg & { asks: Ask[]; waiting?: string | null };
 const targetKey = (t: Target) => `${t.provider}/${t.accountId ?? ""}`;
 const baseName = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 
-function useTargets() {
+/** Accounts are read again whenever Chats is shown: one added in Settings meanwhile must be pickable. */
+function useTargets(visible: boolean) {
   const [accounts, setAccounts] = useState<Account[]>([]);
-  useEffect(() => { void api.listAccounts().then(setAccounts, () => {}); }, []);
+  useEffect(() => { if (visible) void api.listAccounts().then(setAccounts, () => {}); }, [visible]);
   // Short: "Claude - gin", "Codex - default".
   const providerLabel = (kind: ProviderKind) => (kind === "claudeCode" ? "Claude" : "Codex");
   // Claude Code's default login comes first: it is what most people already use.
@@ -56,7 +57,7 @@ export function Chats({ visible, startIn, focus, onActivity, onFinished, onAskin
   const [recent, setRecent] = useState<CliChatSummary[]>([]);
   // First message of a chat started from the home screen, sent by its view once it loads.
   const firstMessage = useRef(new Map<string, { text: string; files: string[] }>());
-  const { targets, label } = useTargets();
+  const { targets, label } = useTargets(visible);
   // A "Chat" button elsewhere (Workspaces) opens the New chat tab with that folder chosen.
   const [startSeen, setStartSeen] = useState(0);
   if (startIn && startIn.n !== startSeen) { setStartSeen(startIn.n); setSelected(NEW); }

@@ -436,7 +436,7 @@ function ToolCard({ tool, stage, installed, lines, onAsk, onCancel, onInstall, o
           </div>
         </div>
       )}
-      {view === "signingIn" && <div className="pl-13"><SignInPanel docs={tool.docs} lines={lines} onCode={onCode} onCancel={onCancelSignIn} /></div>}
+      {view === "signingIn" && <div className="pl-13"><SignInPanel docs={tool.docs} lines={lines} onCode={onCode} onCancel={onCancelSignIn} codeEntry={tool.kind !== "codex"} /></div>}
     </div>
   );
 }
@@ -445,7 +445,8 @@ function ToolCard({ tool, stage, installed, lines, onAsk, onCancel, onInstall, o
 const OPENS_LINK_ITSELF = /Windows/i.test(navigator.userAgent);
 
 /** While the CLI's own sign-in runs: the browser does the work; a code it shows can be pasted here. */
-export function SignInPanel({ docs, lines, onCode, onCancel }: { docs: string; lines: string[]; onCode: (code: string) => void; onCancel: () => void }) {
+/** `codeEntry`: the sign-in may show a code to paste (Claude Code); Codex signs in without one. */
+export function SignInPanel({ docs, lines, onCode, onCancel, codeEntry = true }: { docs: string; lines: string[]; onCode: (code: string) => void; onCancel: () => void; codeEntry?: boolean }) {
   const [code, setCode] = useState("");
   const [copied, setCopied] = useState(false);
   const url = [...lines].reverse().map((l) => l.match(URL_RE)?.[0]).find(Boolean);
@@ -477,10 +478,10 @@ export function SignInPanel({ docs, lines, onCode, onCancel }: { docs: string; l
           </a>
         )}
       </p>
-      <div className="flex gap-2">
+      {codeEntry && <div className="flex gap-2">
         <Input aria-label="Sign-in code" placeholder="Paste the code if your browser shows one" value={code} onChange={(e) => setCode(e.target.value)} className="h-9" />
         <Button variant="outline" type="submit" disabled={!code.trim()} className="h-9">Submit</Button>
-      </div>
+      </div>}
       <Button size="sm" variant="ghost" className="self-start text-muted-foreground" onClick={onCancel}>Cancel</Button>
     </form>
   );
@@ -576,7 +577,7 @@ function AddAccountCard({ tool, checked, onSelect, another, name, onName, accoun
               <Button size="sm" disabled={!account && !isAccountName(name)} onClick={onSignIn}><LogIn aria-hidden /> Sign in</Button>
             </div>
           )}
-          {stage === "signingIn" && <SignInPanel docs={tool.docs} lines={lines} onCode={onCode} onCancel={onCancel} />}
+          {stage === "signingIn" && <SignInPanel docs={tool.docs} lines={lines} onCode={onCode} onCancel={onCancel} codeEntry={tool.kind !== "codex"} />}
         </div>
       )}
     </div>

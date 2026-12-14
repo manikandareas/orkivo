@@ -4,9 +4,24 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { api, errorMessage, PROVIDERS, type Account, type ProviderKind } from "@/ipc";
+import { api, type AccountStatus, errorMessage, PROVIDERS, type Account, type ProviderKind } from "@/ipc";
 import { ModelSelect } from "@/ModelSelect";
 import { docsOf, SignInPanel } from "@/Onboarding";
+
+/** Whether a Codex login is signed in and its plan, as Codex's app-server reports it. */
+function CodexSignedIn({ accountId, refresh }: { accountId: string; refresh: number }) {
+  const [status, setStatus] = useState<AccountStatus | null>(null);
+  useEffect(() => {
+    if (!refresh) return;
+    let live = true;
+    api.accountStatus(accountId).then((s) => { if (live) setStatus(s); }, () => { if (live) setStatus(null); });
+    return () => { live = false; };
+  }, [accountId, refresh]);
+  if (!status) return null;
+  return status.signedIn
+    ? <Badge variant="secondary">signed in{status.plan ? ` · ${status.plan}` : ""}</Badge>
+    : <Badge variant="outline">not signed in</Badge>;
+}
 
 export const selectClass = "h-8 border border-input bg-background px-2 text-sm";
 
@@ -96,7 +111,7 @@ export function Accounts({ providerSetup }: { providerSetup?: ReactNode }) {
           {signIn && (
             <div role="region" aria-label={`Sign in to ${signIn.account.name}`} className="mt-4 border-t pt-4">
               <p className="mb-2 text-sm font-medium">Signing in to {signIn.account.name}</p>
-              <SignInPanel docs={docsOf(signIn.account.providerKind)} lines={signIn.lines}
+              <SignInPanel docs={docsOf(signIn.account.providerKind)} lines={signIn.lines} codeEntry={signIn.account.providerKind !== "codex"}
                 onCode={(code) => void api.providerLoginInput(signIn.account.providerKind, code).catch((e) => setError(errorMessage(e)))}
                 onCancel={cancelSignIn} />
             </div>
@@ -124,6 +139,7 @@ export function Accounts({ providerSetup }: { providerSetup?: ReactNode }) {
                     <li key={a.id} className="flex flex-wrap items-center gap-2 border bg-card p-2">
                       <span className="font-medium">{a.name}</span>
                       {a.isDefault && <Badge variant="secondary">default</Badge>}
+                      {a.providerKind === "codex" && <CodexSignedIn accountId={a.id} refresh={signIn ? 0 : 1} />}
                       <span className="mr-auto break-all font-mono text-xs text-muted-foreground">{a.configDir}</span>
                       <Button size="sm" variant="outline" disabled={!!signIn} onClick={() => startSignIn(a)}>
                         <LogIn aria-hidden /> Sign in

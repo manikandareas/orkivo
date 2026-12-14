@@ -1249,11 +1249,13 @@ async fn install_provider(
     Ok(provider::detect(kind, provider::search_path().as_deref()))
 }
 
-/// Runs the confirmed executable's own sign-in command, for an Orkivo account's login folder or
-/// (`account_id` None) the provider's default one. Resolves when it exits successfully; Orkivo
-/// never reads what it stores.
+/// Signs in an Orkivo account's login folder or (`account_id` None) the provider's default one.
+/// Codex signs in through its app-server (`account/login/start`, docs/provider-engine.md P5) and
+/// Orkivo opens the browser; Claude Code runs its own `claude auth login`. Resolves when the
+/// sign-in succeeded; Orkivo never reads what the CLI stores.
 #[tauri::command]
-async fn provider_login(
+async fn provider_login<Rt: tauri::Runtime>(
+    app: tauri::AppHandle<Rt>,
     store: State<'_, Store>,
     runs: State<'_, SetupRuns>,
     kind: ProviderKind,
@@ -1261,6 +1263,24 @@ async fn provider_login(
     on_line: Channel<String>,
 ) -> R<()> {
     let home = account_home(&store, kind, account_id).await?;
+    if kind == ProviderKind::Codex {
+        let open = |url: &str| {
+            use tauri_plugin_opener::OpenerExt;
+            if is_sign_in_url(url) {
+                let _ = app.opener().open_url(url, None::<&str>);
+            }
+        };
+        return Ok(orkivo_core::engine::codex::sign_in(
+            &store,
+            home.as_deref(),
+            setup::LOGIN_TIMEOUT,
+            |line| {
+                let _ = on_line.send(line);
+            },
+            open,
+        )
+        .await?);
+    }
     let profile = store
         .list_profiles()
         .await?
@@ -1326,6 +1346,19 @@ fn setup_cancel(runs: State<'_, SetupRuns>, kind: ProviderKind) {
     if let Ok(run) = runs.get(kind) {
         run.cancel();
     }
+    if kind == ProviderKind::Codex {
+        orkivo_core::engine::codex::cancel_sign_in();
+    }
+}
+
+/// Whether a Codex login is signed in, and its plan, from the app-server (`account/read`).
+#[tauri::command]
+async fn account_status(
+    store: State<'_, Store>,
+    account_id: Option<String>,
+) -> R<orkivo_core::engine::codex::AccountStatus> {
+    let home = account_home(&store, ProviderKind::Codex, account_id).await?;
+    Ok(orkivo_core::engine::codex::account_status(&store, home.as_deref()).await?)
 }
 
 #[tauri::command]
@@ -2457,6 +2490,7 @@ fn with_commands<Rt: tauri::Runtime>(builder: tauri::Builder<Rt>) -> tauri::Buil
         confirm_executable,
         install_provider,
         provider_login,
+        account_status,
         provider_login_input,
         setup_cancel,
         start_session,
