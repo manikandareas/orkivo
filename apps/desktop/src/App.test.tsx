@@ -465,7 +465,8 @@ beforeEach(() => {
         return (args as { provider: string }).provider === "codex"
           ? [{ id: "gpt-test", displayName: "GPT Test", description: null, isDefault: true,
             efforts: [{ id: "low", description: "Fast" }, { id: "high", description: "Thorough" }], defaultEffort: "low" }]
-          : ["opus", "sonnet", "haiku"].map((id) => ({ id, displayName: id, description: id === "sonnet" ? "Everyday tasks" : null, isDefault: false }));
+          : ["opus", "sonnet", "haiku"].map((id) => ({ id, displayName: id, description: id === "sonnet" ? "Everyday tasks" : null, isDefault: false,
+            efforts: id === "opus" ? [{ id: "low", description: null }, { id: "high", description: null }, { id: "xhigh", description: null }] : [] }));
       case "set_account_model":
         return null;
     }
@@ -1498,7 +1499,8 @@ test("Chats: Claude Code default login is preselected; the first message starts 
   render(<App />);
   await user.click(within(screen.getByRole("navigation", { name: "Main" })).getByRole("button", { name: "Chats" }));
   expect(await screen.findByRole("heading", { name: "What can I help you with?" })).toBeVisible();
-  expect(screen.getByRole("button", { name: /^Model and account/ })).toHaveTextContent("Claude - default·Default model");
+  // One chip beside Send says who answers and with which model.
+  expect(screen.getByRole("button", { name: /^Model:/ })).toHaveTextContent("default·Default model");
   await user.click(screen.getByRole("button", { name: "Attach files" }));
   expect(await screen.findByRole("list", { name: "Attachments" })).toHaveTextContent("notes.txt");
   // A folder is required before the first message: files the AI creates are saved there.
@@ -1521,18 +1523,23 @@ test("Chats: Claude Code default login is preselected; the first message starts 
   expect(await screen.findByRole("tab", { name: "What is the budget?" })).toBeVisible();
   expect(screen.getByLabelText("1 open chats")).toHaveTextContent("1");
   // The model picker sits beside Send and changes the model for later replies.
-  const chatPicker = within(screen.getByRole("region", { name: /^Chat:/ })).getByRole("button", { name: /^Model and account/ });
-  await user.click(chatPicker);
+  const chatRegion = () => within(screen.getByRole("region", { name: /^Chat:/ }));
+  const pickerOpen = () => screen.queryByRole("radiogroup", { name: "Model" });
+  await user.click(chatRegion().getByRole("button", { name: /^Model:/ }));
   // Each model shows the provider's description; the list can be asked for again.
   expect(await screen.findByText("Everyday tasks")).toBeVisible();
   const asked = calls.filter((c) => c.cmd === "list_models").length;
-  await user.click(screen.getByRole("menuitem", { name: "Refresh model list" }));
+  await user.click(screen.getByRole("button", { name: "Refresh model list" }));
   await waitFor(() => expect(calls.filter((c) => c.cmd === "list_models").length).toBe(asked + 1));
-  await user.click(await screen.findByRole("menuitemradio", { name: /^sonnet/ }));
+  // The list can be searched.
+  await user.type(screen.getByRole("textbox", { name: "Search models" }), "son");
+  expect(within(pickerOpen()!).queryByRole("radio", { name: /^opus/ })).toBeNull();
+  await user.click(await screen.findByRole("radio", { name: /^sonnet/ }));
   expect(calls.find((c) => c.cmd === "chat_set_model")?.args).toEqual({ id: "c1", model: "sonnet" });
   // MCP servers are on unless the user turns them off for this chat.
   expect(calls.some((c) => c.cmd === "chat_set_mcp_off")).toBe(false);
-  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  // A model without reasoning levels closes the picker.
+  await waitFor(() => expect(pickerOpen()).toBeNull());
   await user.click(screen.getByRole("button", { name: "MCP on" }));
   expect(await screen.findByRole("button", { name: "MCP off" })).toBeVisible();
   expect(calls.find((c) => c.cmd === "chat_set_mcp_off")?.args).toEqual({ id: "c1", off: true });
@@ -1542,10 +1549,9 @@ test("Chats: Claude Code default login is preselected; the first message starts 
   // No commands left running: no Tasks button.
   expect(screen.queryByRole("button", { name: /^Tasks/ })).toBeNull();
   // The account can be switched in a running chat too, from the same menu, which says what switching does.
-  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-  await user.click(chatPicker);
+  await user.click(chatRegion().getByRole("button", { name: /^Model:/ }));
   expect(await screen.findByText(/Switching starts a new conversation/)).toBeVisible();
-  await user.click(screen.getByRole("menuitemradio", { name: "Codex - default" }));
+  await user.click(within(screen.getByRole("radiogroup", { name: "Account" })).getByRole("radio", { name: "Codex - default" }));
   expect(calls.find((c) => c.cmd === "chat_set_account")?.args).toEqual({ id: "c1", provider: "codex", accountId: null });
   // A chat asks before commands and edits until the user picks another mode; full access needs a confirmation.
   const modes = await screen.findByRole("combobox", { name: "Permissions" });
@@ -1558,16 +1564,19 @@ test("Chats: Claude Code default login is preselected; the first message starts 
   await user.click(await screen.findByRole("button", { name: "Give full access" }));
   expect(calls.filter((c) => c.cmd === "chat_set_mode").at(-1)?.args).toEqual({ id: "c1", mode: "full-access", confirm: true });
   // Codex models list their effort levels; the chosen one goes with later replies.
-  await user.click(within(screen.getByRole("region", { name: /^Chat:/ })).getByRole("button", { name: /^Model and account/ }));
-  expect(await screen.findByRole("menuitemradio", { name: /Default effort/ })).toBeVisible();
-  await user.click(screen.getByRole("menuitemradio", { name: /^high/ }));
+  // They show beside the models, as the model's Reasoning.
+  await user.keyboard("{Escape}");
+  await user.click(chatRegion().getByRole("button", { name: /^Model:/ }));
+  const reasoning = await screen.findByRole("radiogroup", { name: "Reasoning" });
+  expect(within(reasoning).getByRole("radio", { name: /^Default/ })).toBeVisible();
+  await user.click(within(reasoning).getByRole("radio", { name: /^High/ }));
   expect(calls.find((c) => c.cmd === "chat_set_effort")?.args).toEqual({ id: "c1", effort: "high" });
   // Plan: the AI plans first and changes nothing until it is turned off.
-  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  await waitFor(() => expect(pickerOpen()).toBeNull());
   await user.click(screen.getByRole("button", { name: "Plan" }));
   expect(calls.find((c) => c.cmd === "chat_set_plan")?.args).toEqual({ id: "c1", plan: true });
   expect(await screen.findByRole("button", { name: "Plan", pressed: true })).toBeVisible();
-  await waitFor(() => expect(chatPicker).toHaveTextContent("Codex - default"));
+  await waitFor(() => expect(chatRegion().getByRole("button", { name: /^Model:/ })).toHaveAccessibleName(/Codex - default$/));
   await user.keyboard("{Escape}");
   // Project memory edits the folder's CLAUDE.md, shared by every chat there.
   await user.click(screen.getByRole("button", { name: "Project memory" }));
@@ -1681,11 +1690,11 @@ test("Chats: a vanished CLI offers to confirm it again, in the reply and in the 
   expect(calls.filter((c) => c.cmd === "confirm_executable")).toHaveLength(1);
   // The model list fails the same way; its menu offers the same fix and then lists the models.
   cliGone = true;
-  await user.click(within(screen.getByRole("region", { name: /^Chat:/ })).getByRole("button", { name: /^Model and account/ }));
-  await user.click(await screen.findByRole("menuitem", { name: "Refresh model list" }));
+  await user.click(within(screen.getByRole("region", { name: /^Chat:/ })).getByRole("button", { name: /^Model:/ }));
+  await user.click(await screen.findByRole("button", { name: "Refresh model list" }));
   expect(await screen.findByText(/Model list unavailable: \/old\/claude: cannot be resolved/)).toBeVisible();
   await user.click(screen.getByRole("button", { name: "Confirm Claude Code again" }));
-  expect(await screen.findByRole("menuitemradio", { name: /^sonnet/ })).toBeVisible();
+  expect(await screen.findByRole("radio", { name: /^sonnet/ })).toBeVisible();
 });
 
 test("a chat asking for approval in the background notifies the system, and a click opens it", async () => {
@@ -1766,20 +1775,38 @@ test("Chats: a message joins the running reply; replies can be forked or gone ba
   expect(calls.find((c) => c.cmd === "chat_rename")?.args).toEqual({ id: "c1", title: "Budget review" });
 });
 
+test("Chats: a new chat starts with the model and reasoning picked in its one chip", async () => {
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(within(screen.getByRole("navigation", { name: "Main" })).getByRole("button", { name: "Chats" }));
+  await user.click(await screen.findByRole("button", { name: /Choose folder/ }));
+  // Only one picker in the composer.
+  expect(screen.getAllByRole("button", { name: /^Model:/ })).toHaveLength(1);
+  await user.click(screen.getByRole("button", { name: /^Model:/ }));
+  // A model with reasoning levels keeps the picker open for them.
+  await user.click(await screen.findByRole("radio", { name: /^opus/ }));
+  const reasoning = await screen.findByRole("radiogroup", { name: "Reasoning" });
+  await user.click(within(reasoning).getByRole("radio", { name: /^Extra high/ }));
+  expect(screen.getByRole("button", { name: /^Model:/ })).toHaveTextContent("opusExtra high");
+  await user.type(screen.getByRole("textbox", { name: "Message" }), "hi{Enter}");
+  await waitFor(() => expect(calls.find((c) => c.cmd === "chat_create")?.args).toMatchObject({ model: "opus" }));
+  await waitFor(() => expect(calls.find((c) => c.cmd === "chat_set_effort")?.args).toEqual({ id: "c1", effort: "xhigh" }));
+});
+
 test("Chats: an account added in Settings can be picked when Chats is shown again", async () => {
   const user = userEvent.setup();
   render(<App />);
   const nav = within(screen.getByRole("navigation", { name: "Main" }));
   await user.click(nav.getByRole("button", { name: "Chats" }));
-  await user.click(await screen.findByRole("button", { name: /^Model and account/ }));
-  expect(await screen.findByRole("menuitemradio", { name: "Codex - cx" })).toBeVisible();
-  expect(screen.queryByRole("menuitemradio", { name: "Codex - Manik-codex" })).toBeNull();
+  await user.click(await screen.findByRole("button", { name: /^Model:/ }));
+  expect(await screen.findByRole("radio", { name: "Codex - cx" })).toBeVisible();
+  expect(screen.queryByRole("radio", { name: "Codex - Manik-codex" })).toBeNull();
   await user.keyboard("{Escape}");
   accounts = [...accounts, { id: "c2", providerKind: "codex", name: "Manik-codex", configDir: "/home/u/codex-m", model: null, isDefault: false }];
   await openSettings("Accounts");
   await user.click(nav.getByRole("button", { name: "Chats" }));
-  await user.click(await screen.findByRole("button", { name: /^Model and account/ }));
-  expect(await screen.findByRole("menuitemradio", { name: "Codex - Manik-codex" })).toBeVisible();
+  await user.click(await screen.findByRole("button", { name: /^Model:/ }));
+  expect(await screen.findByRole("radio", { name: "Codex - Manik-codex" })).toBeVisible();
 });
 
 test("Chats: commands the AI left running show as Tasks, each with Stop", async () => {

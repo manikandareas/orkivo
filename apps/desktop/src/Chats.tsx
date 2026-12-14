@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { documentDir } from "@tauri-apps/api/path";
-import { ArrowUp, BookOpen, Check, FileText, FolderOpen, GitFork, Globe, ListChecks, LoaderCircle, Paperclip, Pencil, PencilLine, Plug, Plus, RefreshCw, Search, Shrink, Square, SquareTerminal, Trash2, Undo2, X } from "lucide-react";
+import { ArrowUp, BookOpen, Check, ChevronDown, FileText, FolderOpen, GitFork, Globe, ListChecks, LoaderCircle, Lock, LockOpen, Pencil, PencilLine, Plug, Plus, RefreshCw, Search, Shrink, Square, SquareTerminal, Trash2, Undo2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog, Dialog, DialogContent, type ConfirmRequest } from "@/components/ui/dialog";
 import { ConfirmAgain, ModelPicker } from "@/ModelSelect";
@@ -12,7 +12,10 @@ const OPEN_KEY = "orkivo.chats.open";
 const MCP_OFF_KEY = "orkivo.chats.mcpOff";
 const NEW = "new";
 const STEP_ICONS = { read: FileText, edit: PencilLine, search: Search, web: Globe, command: SquareTerminal, tool: Plug, compact: Shrink } as const;
-const pill = "h-8 max-w-56 truncate rounded-full border bg-background px-3 text-xs text-muted-foreground hover:text-foreground";
+/** An item of the bar under the composer: quiet until hovered. */
+const pill = "inline-flex h-7 max-w-56 shrink-0 items-center gap-1.5 truncate rounded-md px-2 text-xs text-muted-foreground outline-none hover:bg-accent hover:text-accent-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50";
+/** An icon-only item of that bar. */
+const barIcon = "size-7 rounded-md text-muted-foreground hover:text-accent-foreground";
 
 type Target = { provider: ProviderKind; accountId: string | null };
 type Ask = { id: string; tool: string; step: ChatStep; detail: string; questions?: AgentQuestion[]; answer?: "allow" | "session" | "deny"; answers?: Record<string, string> };
@@ -142,6 +145,8 @@ function Home({ initialFolder, visible, targets, recent, label, onOpen, onStart,
 }) {
   const [key, setKey] = useState("");
   const [model, setModel] = useState("");
+  // Each model lists its own levels, so another model or account starts from its default.
+  const [effort, setEffort] = useState("");
   const [folder, setFolder] = useState<string | null>(initialFolder);
   // Default: the user's Documents folder (Windows, macOS and Linux), still changeable.
   useEffect(() => {
@@ -164,6 +169,7 @@ function Home({ initialFolder, visible, targets, recent, label, onOpen, onStart,
     try {
       const chat = await api.chatCreate(chosen.provider, chosen.accountId, model, folder);
       if (mcpOff && chosen.provider === "claudeCode") await api.chatSetMcpOff(chat.id, true);
+      if (effort) await api.chatSetEffort(chat.id, effort);
       onStart(chat.id, text, files);
       return true;
     } catch (failure) {
@@ -182,18 +188,20 @@ function Home({ initialFolder, visible, targets, recent, label, onOpen, onStart,
     <div className="flex h-full flex-col items-center overflow-y-auto px-4">
       <div className="mx-auto flex w-full max-w-2xl flex-1 flex-col justify-center gap-6 py-10">
         <h2 className="text-center font-heading text-3xl font-semibold">What can I help you with?</h2>
-        <Composer visible={visible} busy={busy} autoFocus onSend={start} blocked={folder ? undefined : "Choose a folder first"} placeholder="Ask anything, or drop files here…"
-          model={chosen && <ModelPicker targets={targets} target={chosen} model={model} onModel={setModel}
-            onTarget={(t) => { setKey(targetKey(t)); setModel(""); }} />}
-          footer={
-            <>
-              <button type="button" className={`${pill} ${folder ? "" : "border-brand text-foreground"}`}
-                title={folder ?? "Required: the folder where the AI reads and saves files"} onClick={() => void pickFolder()}>
-                <FolderOpen aria-hidden className="mr-1 inline size-3.5" />{folder ? baseName(folder) : "Choose folder *"}
-              </button>
-              {chosen?.provider === "claudeCode" && <McpToggle off={mcpOff} onChange={(off) => { setMcpOff(off); localStorage.setItem(MCP_OFF_KEY, off ? "1" : "0"); }} />}
-            </>
-          } />
+        {chosen && <ModelPicker targets={targets} target={chosen} model={model} onModel={(m) => { setModel(m); setEffort(""); }}
+          effort={effort} onEffort={setEffort} onTarget={(t) => { setKey(targetKey(t)); setModel(""); setEffort(""); }}>
+          {(modelChip) => (
+            <Composer visible={visible} busy={busy} autoFocus onSend={start} blocked={folder ? undefined : "Choose a folder first"} placeholder="Ask anything, or drop files here…"
+              model={modelChip}
+              footer={<>
+                <button type="button" className={`${pill} ${folder ? "" : "text-foreground ring-1 ring-brand"}`}
+                  title={folder ?? "Required: the folder where the AI reads and saves files"} onClick={() => void pickFolder()}>
+                  <FolderOpen aria-hidden className="size-3.5 shrink-0" />{folder ? baseName(folder) : "Choose folder *"}
+                </button>
+                {chosen.provider === "claudeCode" && <McpToggle off={mcpOff} onChange={(off) => { setMcpOff(off); localStorage.setItem(MCP_OFF_KEY, off ? "1" : "0"); }} />}
+              </>} />
+          )}
+        </ModelPicker>}
         {error && <p role="alert" className="text-center text-sm text-destructive">{error}</p>}
         <p className="text-center text-xs text-muted-foreground">
           The AI works with files in the chat's folder and asks before changing anything. It can search the web and use your connected tools such as Databases.
@@ -229,18 +237,18 @@ function Home({ initialFolder, visible, targets, recent, label, onOpen, onStart,
 /** Claude starts the account's MCP servers before a chat's first reply; turning them off makes it start sooner. */
 function PlanToggle({ plan, disabled, onChange }: { plan: boolean; disabled?: boolean; onChange: (plan: boolean) => void }) {
   return (
-    <button type="button" aria-pressed={plan} disabled={disabled} className={`${pill} disabled:opacity-50 ${plan ? "border-primary text-foreground" : ""}`} onClick={() => onChange(!plan)}
+    <button type="button" aria-pressed={plan} disabled={disabled} className={`${pill} ${plan ? "bg-accent text-accent-foreground" : ""}`} onClick={() => onChange(!plan)}
       title={plan ? "Plan is on: the AI plans and changes nothing. Turn it off, or allow the plan when asked, to carry it out" : "Turn on to have the AI plan first, without changing anything"}>
-      <ListChecks aria-hidden className="mr-1 inline size-3.5" />Plan
+      <ListChecks aria-hidden className="size-3.5 shrink-0" />Plan
     </button>
   );
 }
 
 function McpToggle({ off, disabled, onChange }: { off: boolean; disabled?: boolean; onChange: (off: boolean) => void }) {
   return (
-    <button type="button" disabled={disabled} className={`${pill} disabled:opacity-50`} onClick={() => onChange(!off)}
+    <button type="button" disabled={disabled} className={pill} onClick={() => onChange(!off)}
       title={off ? "MCP servers are off: the first reply starts sooner, but the AI cannot use tools such as Databases" : "MCP servers start before the first reply. Turn them off for a faster start when you don't need tools such as Databases"}>
-      <Plug aria-hidden className="mr-1 inline size-3.5" />{off ? "MCP off" : "MCP on"}
+      <Plug aria-hidden className="size-3.5 shrink-0" />{off ? "MCP off" : "MCP on"}
     </button>
   );
 }
@@ -294,7 +302,11 @@ function ModeSelect({ mode, disabled, onChange }: { mode: RuntimeMode; disabled?
   const current = MODES.find((m) => m.mode === mode) ?? MODES[0];
   return (
     <>
-      <select aria-label="Permissions" title={current.title} disabled={disabled} value={mode} className={`${pill} disabled:opacity-50`}
+      <span className="relative inline-flex shrink-0 items-center text-muted-foreground hover:text-accent-foreground">
+      {mode === "full-access"
+        ? <LockOpen aria-hidden className="pointer-events-none absolute left-2 size-3.5" />
+        : <Lock aria-hidden className="pointer-events-none absolute left-2 size-3.5" />}
+      <select aria-label="Permissions" title={current.title} disabled={disabled} value={mode} className={`${pill} appearance-none bg-transparent pr-6 pl-7`}
         onChange={(e) => {
           const next = e.target.value as RuntimeMode;
           if (next !== "full-access") { onChange(next, false); return; }
@@ -307,6 +319,8 @@ function ModeSelect({ mode, disabled, onChange }: { mode: RuntimeMode; disabled?
         }}>
         {MODES.map((m) => <option key={m.mode} value={m.mode}>{m.label}</option>)}
       </select>
+      <ChevronDown aria-hidden className="pointer-events-none absolute right-1.5 size-3.5" />
+      </span>
       <ConfirmDialog request={confirm} onCancel={() => setConfirm(null)} />
     </>
   );
@@ -319,11 +333,12 @@ function Composer({ visible, busy, onSend, onSteer, onStop, footer, model, place
   onSteer?: (text: string) => Promise<boolean>;
   /** Why sending is not possible yet (Send is disabled and shows it). */
   blocked?: string;
-  /** Model picker, shown beside the send button. */
+  /** Who answers, the model and its reasoning: one chip beside the send button. */
   model?: ReactNode;
   busy: boolean;
   onSend: (text: string, files: string[]) => Promise<boolean> | boolean;
   onStop?: () => void;
+  /** The bar under the box: the chat's folder and settings. */
   footer?: ReactNode;
   placeholder: string;
   autoFocus?: boolean;
@@ -369,36 +384,38 @@ function Composer({ visible, busy, onSend, onSteer, onStop, footer, model, place
   };
 
   return (
-    <form aria-label="Message composer" onSubmit={(e) => { e.preventDefault(); void send(); }}
-      className={`relative flex w-full flex-col gap-2 rounded-2xl border bg-card p-3 shadow-sm focus-within:ring-2 focus-within:ring-ring/40 ${dragging ? "ring-2 ring-primary" : ""}`}>
-      {dragging && <div className="pointer-events-none absolute inset-0 z-10 grid place-items-center rounded-2xl bg-primary/10 text-sm font-medium">Drop files to attach</div>}
-      {files.length > 0 && (
-        <ul aria-label="Attachments" className="flex flex-wrap gap-1.5">
-          {files.map((f) => (
-            <li key={f} title={f} className="flex max-w-56 items-center gap-1 rounded-lg border bg-muted px-2 py-1 text-xs">
-              <FileText aria-hidden className="size-3.5 shrink-0" /><span className="truncate">{baseName(f)}</span>
-              <button type="button" aria-label={`Remove ${baseName(f)}`} className="rounded p-0.5 hover:bg-background" onClick={() => setFiles((x) => x.filter((y) => y !== f))}><X aria-hidden className="size-3" /></button>
-            </li>
-          ))}
-        </ul>
-      )}
-      <textarea aria-label="Message" rows={Math.min(10, Math.max(2, draft.split("\n").length))} value={draft} autoFocus={autoFocus}
-        onChange={(e) => setDraft(e.target.value)} onKeyDown={onKey} placeholder={placeholder}
-        className="max-h-72 w-full resize-none bg-transparent px-1 text-[15px] leading-relaxed outline-none placeholder:text-muted-foreground" />
-      <div className="flex flex-wrap items-center gap-1.5">
-        <Button type="button" variant="ghost" size="icon" className="rounded-full" aria-label="Attach files" title="Attach files (or drag them here)"
-          onClick={() => void api.chatPickFiles().then(add, () => {})}><Paperclip aria-hidden /></Button>
-        {footer}
-        <span className="flex-1" />
-        {model}
-        {steering && <Button type="submit" size="icon" variant="outline" className="rounded-full" aria-label="Send to the running reply"
-          title={files.length > 0 ? "Attach files after the reply ends" : "Send now: the AI reads it while it works (Enter)"}
-          disabled={!draft.trim() || files.length > 0}><ArrowUp aria-hidden /></Button>}
-        {busy && onStop
-          ? <Button type="button" size="icon" variant="destructive" className="rounded-full" aria-label="Stop" title="Stop the reply" onClick={onStop}><Square aria-hidden /></Button>
-          : <Button type="submit" size="icon" className="rounded-full" aria-label="Send" title={blocked ?? "Send (Enter)"} disabled={busy || !!blocked || (!draft.trim() && files.length === 0)}><ArrowUp aria-hidden /></Button>}
-      </div>
-    </form>
+    <div className="flex w-full flex-col gap-1">
+      <form aria-label="Message composer" onSubmit={(e) => { e.preventDefault(); void send(); }}
+        className={`relative flex w-full flex-col rounded-xl border bg-card shadow-sm transition-shadow focus-within:ring-2 focus-within:ring-ring/30 ${dragging ? "ring-2 ring-primary" : ""}`}>
+        {dragging && <div className="pointer-events-none absolute inset-0 z-10 grid place-items-center bg-primary/10 text-sm font-medium">Drop files to attach</div>}
+        {files.length > 0 && (
+          <ul aria-label="Attachments" className="flex flex-wrap gap-1.5 px-3 pt-3">
+            {files.map((f) => (
+              <li key={f} title={f} className="flex max-w-56 items-center gap-1 rounded-md border bg-muted px-2 py-1 text-xs">
+                <FileText aria-hidden className="size-3.5 shrink-0" /><span className="truncate">{baseName(f)}</span>
+                <button type="button" aria-label={`Remove ${baseName(f)}`} className="rounded p-0.5 hover:bg-background" onClick={() => setFiles((x) => x.filter((y) => y !== f))}><X aria-hidden className="size-3" /></button>
+              </li>
+            ))}
+          </ul>
+        )}
+        <textarea aria-label="Message" rows={Math.min(10, Math.max(2, draft.split("\n").length))} value={draft} autoFocus={autoFocus}
+          onChange={(e) => setDraft(e.target.value)} onKeyDown={onKey} placeholder={placeholder}
+          className="max-h-72 w-full resize-none bg-transparent px-4 pt-4 pb-1 text-[15px] leading-relaxed outline-none placeholder:text-muted-foreground" />
+        <div className="flex min-w-0 items-center gap-1 px-2 pb-2">
+          <Button type="button" variant="ghost" size="icon" className="shrink-0 rounded-full" aria-label="Attach files" title="Attach files (or drag them here)"
+            onClick={() => void api.chatPickFiles().then(add, () => {})}><Plus aria-hidden /></Button>
+          <span className="min-w-2 flex-1" />
+          {model}
+          {steering && <Button type="submit" size="icon" variant="outline" className="shrink-0 rounded-full" aria-label="Send to the running reply"
+            title={files.length > 0 ? "Attach files after the reply ends" : "Send now: the AI reads it while it works (Enter)"}
+            disabled={!draft.trim() || files.length > 0}><ArrowUp aria-hidden /></Button>}
+          {busy && onStop
+            ? <Button type="button" size="icon" variant="destructive" className="shrink-0 rounded-full" aria-label="Stop" title="Stop the reply" onClick={onStop}><Square aria-hidden /></Button>
+            : <Button type="submit" size="icon" className="shrink-0 rounded-full" aria-label="Send" title={blocked ?? "Send (Enter)"} disabled={busy || !!blocked || (!draft.trim() && files.length === 0)}><ArrowUp aria-hidden /></Button>}
+        </div>
+      </form>
+      {footer && <div role="group" aria-label="Chat settings" className="flex min-w-0 flex-wrap items-center gap-0.5 px-1">{footer}</div>}
+    </div>
   );
 }
 
@@ -576,29 +593,34 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
       <ConfirmDialog request={confirm} onCancel={() => setConfirm(null)} />
       {reconfirm && <p className="shrink-0 text-center"><ConfirmAgain provider={chat.provider} onDone={() => { setError(""); setReconfirm(false); }} /></p>}
       <div className="w-full shrink-0 px-4 pt-2">
-        <Composer visible={visible} busy={!!pending} onStop={() => void api.chatStop(id)} placeholder={pending ? "Add to the running reply…" : "Reply…"}
-          onSteer={steer}
-          onSend={(text, files) => send(chat, text, files)}
-          model={<ModelPicker target={chat} model={chat.model} accountsDisabled={!!pending}
-            // A removed account still names this chat's login.
-            targets={targets.some((t) => targetKey(t.target) === targetKey(chat)) ? targets : [{ target: chat, label: label(chat) }, ...targets]}
-            switchNote="Switching starts a new conversation with that account; the AI gets a recap of this chat."
-            onTarget={(t) => void api.chatSetAccount(id, t.provider, t.accountId).then(setChat, (err) => setError(errorMessage(err)))}
-            onModel={(m) => void api.chatSetModel(id, m).then(setChat, (e) => setError(errorMessage(e)))}
-            effort={chat.effort ?? ""} onEffort={(e) => void api.chatSetEffort(id, e).then(setChat, (err) => setError(errorMessage(err)))} />}
-          footer={<><ProjectMemory chatId={id} provider={chat.provider} />
-            <PlanToggle plan={!!chat.plan} disabled={!!pending}
-              onChange={(plan) => void api.chatSetPlan(id, plan).then(setChat, (e) => setError(errorMessage(e)))} />
-            <TasksButton chatId={id} visible={visible} busy={!!pending} />
-            <Button type="button" variant="ghost" size="icon" className="rounded-full" aria-label="Compact" disabled={!!pending || !chat.session}
-              title="Compact: summarize the conversation so far, so long chats stay fast and within the model's limits"
-              onClick={() => void run(chat.title, () => api.chatCompact(id, onEvent))}><Shrink aria-hidden /></Button>
-            <McpStatus chatId={id} />
-            <ModeSelect mode={chat.runtimeMode ?? "approval-required"} disabled={!!pending}
-              onChange={(mode, confirmed) => void api.chatSetMode(id, mode, confirmed).then(setChat, (e) => setError(errorMessage(e)))} />
-            {chat.provider === "claudeCode" && <McpToggle off={!!chat.mcpOff} disabled={!!pending}
-              onChange={(off) => void api.chatSetMcpOff(id, off).then(setChat, (e) => setError(errorMessage(e)))} />}
-            <span className="truncate text-xs text-muted-foreground" title={chat.folder}><FolderOpen aria-hidden className="inline size-3" /> {baseName(chat.folder)}</span></>} />
+        <ModelPicker target={chat} model={chat.model} accountsDisabled={!!pending}
+          // A removed account still names this chat's login.
+          targets={targets.some((t) => targetKey(t.target) === targetKey(chat)) ? targets : [{ target: chat, label: label(chat) }, ...targets]}
+          switchNote="Switching starts a new conversation with that account; the AI gets a recap of this chat."
+          onTarget={(t) => void api.chatSetAccount(id, t.provider, t.accountId).then(setChat, (err) => setError(errorMessage(err)))}
+          onModel={(m) => void api.chatSetModel(id, m).then(setChat, (e) => setError(errorMessage(e)))}
+          effort={chat.effort ?? ""} onEffort={(e) => void api.chatSetEffort(id, e).then(setChat, (err) => setError(errorMessage(err)))}>
+          {(model) => (
+            <Composer visible={visible} busy={!!pending} onStop={() => void api.chatStop(id)} placeholder={pending ? "Add to the running reply…" : "Reply…"}
+              onSteer={steer} onSend={(text, files) => send(chat, text, files)} model={model}
+              footer={<>
+                <span className={`${pill} hover:bg-transparent`} title={chat.folder}><FolderOpen aria-hidden className="size-3.5 shrink-0" /><span className="truncate">{baseName(chat.folder)}</span></span>
+                <ModeSelect mode={chat.runtimeMode ?? "approval-required"} disabled={!!pending}
+                  onChange={(mode, confirmed) => void api.chatSetMode(id, mode, confirmed).then(setChat, (e) => setError(errorMessage(e)))} />
+                <PlanToggle plan={!!chat.plan} disabled={!!pending}
+                  onChange={(plan) => void api.chatSetPlan(id, plan).then(setChat, (e) => setError(errorMessage(e)))} />
+                {chat.provider === "claudeCode" && <McpToggle off={!!chat.mcpOff} disabled={!!pending}
+                  onChange={(off) => void api.chatSetMcpOff(id, off).then(setChat, (e) => setError(errorMessage(e)))} />}
+                <span className="flex-1" />
+                <TasksButton chatId={id} visible={visible} busy={!!pending} />
+                <Button type="button" variant="ghost" size="icon" className={barIcon} aria-label="Compact" disabled={!!pending || !chat.session}
+                  title="Compact: summarize the conversation so far, so long chats stay fast and within the model's limits"
+                  onClick={() => void run(chat.title, () => api.chatCompact(id, onEvent))}><Shrink aria-hidden /></Button>
+                <McpStatus chatId={id} />
+                <ProjectMemory chatId={id} provider={chat.provider} />
+              </>} />
+          )}
+        </ModelPicker>
       </div>
     </section>
   );
@@ -690,7 +712,7 @@ function McpStatus({ chatId }: { chatId: string }) {
   const reconnect = (name: string) => void api.chatMcpReconnect(chatId, name).then(() => { setStatus(`Reconnecting ${name}…`); load(); }, (e) => setStatus(errorMessage(e)));
   return (
     <>
-      <Button type="button" variant="ghost" size="icon" className="rounded-full" aria-label="MCP status" title="MCP servers: their state, and reconnect"
+      <Button type="button" variant="ghost" size="icon" className={barIcon} aria-label="MCP status" title="MCP servers: their state, and reconnect"
         onClick={() => { setOpen(true); setStatus(""); setServers(undefined); load(); }}><Plug aria-hidden /></Button>
       <Dialog.Root open={open} onOpenChange={setOpen}>
         <DialogContent title="MCP servers" description="The tools servers this chat's AI uses, as its CLI reports them.">
@@ -730,7 +752,7 @@ function ProjectMemory({ chatId, provider }: { chatId: string; provider: Provide
   const save = () => void api.chatMemorySet(chatId, draft).then((m) => { setMemory(m); setStatus("Saved. New replies in this folder use it."); }, (e) => setStatus(errorMessage(e)));
   return (
     <>
-      <Button type="button" variant="ghost" size="icon" className="rounded-full" aria-label="Project memory" title={`Project memory (${file}): shared by every chat in this folder`} onClick={show}>
+      <Button type="button" variant="ghost" size="icon" className={barIcon} aria-label="Project memory" title={`Project memory (${file}): shared by every chat in this folder`} onClick={show}>
         <BookOpen aria-hidden />
       </Button>
       <Dialog.Root open={open} onOpenChange={setOpen}>
