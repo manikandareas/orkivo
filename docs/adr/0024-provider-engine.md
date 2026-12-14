@@ -1,6 +1,6 @@
 # ADR 0024: Provider engine on the CLIs' own protocols (T3 Code style)
 
-Status: Accepted by the human (2026-12-14); not implemented · Date: 2026-12-14 · Supersedes [ADR 0008](0008-codex-connections-and-app-server.md) · Amends [ADR 0020](0020-chats-through-provider-clis.md), [ADR 0021](0021-first-run-onboarding.md) and [ARCHITECTURE.md](../ARCHITECTURE.md)
+Status: Accepted by the human (2026-12-14); not implemented · Date: 2026-12-14 · Supersedes [ADR 0008](0008-codex-connections-and-app-server.md) · Amends [ADR 0020](0020-chats-through-provider-clis.md), [ADR 0021](0021-first-run-onboarding.md)
 
 ## Context
 Chats run `codex exec` once per message and Claude Code in `-p` stream-json mode with an MCP helper for approvals (ADR 0020). That leaves out features the CLIs have: Codex approvals and permission modes, steering, background terminals and tasks, interrupt without killing the process, fork, revert, compact and in-band sign-in state. The maintainer wants these to work in Orkivo, stable, and the same way for both providers.
@@ -12,9 +12,9 @@ Three options were tried on 2026-12-14 (macOS arm64, codex-cli 0.177.4, Claude C
 - Claude approvals use `--permission-prompt-tool=stdio` and `can_use_tool`, as T3 Code does; the MCP approval helper (`chat_permission.rs`) is removed.
 - Four runtime modes from T3 Code (Ask first, Accept edits, Auto, Full access) plus Plan, always sent explicitly.
 - Background terminals (Codex, experimental API) and background tasks (Claude) are supported, listed and stoppable. Both CLIs start tools in a session of their own, so on Unix Orkivo tracks the engine's descendants by parent pid and start time, kills them with the engine, and records them for a sweep after a crash; on Windows a Job Object with kill-on-close covers the tree.
-- Codex chats run a `!` command the user typed through `thread/shellCommand`. This is the one exception to "no generic shell execution IPC": user-typed only, Codex only, in the chat folder, bounded, shown as a step.
 - Codex sign-in moves from `codex login` on a PTY to `account/login/start`; Claude keeps `claude auth login`.
 - Supported CLI versions: from codex-cli 0.174.0 and Claude Code 2.1.332, the versions Orkivo has been checked with; below that the chat asks for an update.
+- User shell commands through Codex's `thread/shellCommand` (`!` in the composer) are left out (decided 2026-12-14).
 - Delivered in phases P0–P5 with gates, as described in [provider-engine.md](../provider-engine.md).
 
 ## Alternatives
