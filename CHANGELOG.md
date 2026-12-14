@@ -4,6 +4,8 @@ All notable changes to Orkivo are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-14
+
 ### Fixed
 - Windows: **Check again** could not find Claude Code or Codex right after you installed them, because Orkivo looked only in the `PATH` it started with. It now also looks where their installers, WinGet and npm put them.
 - Windows: terminals and agents in a workspace started in `C:\Windows` instead of the workspace folder, and a CLI installed as a `.cmd` file (npm) did not start.
