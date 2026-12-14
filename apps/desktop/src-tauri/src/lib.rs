@@ -2337,9 +2337,8 @@ pub fn claude_usage_statusline() -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Opened from the Dock or a desktop launcher, the app gets a minimal PATH. Sessions, chats
-    // and a CLI's own `#!/usr/bin/env node` must see the same folders detection searches (ADR 0021).
-    #[cfg(unix)]
+    // The app's own PATH can lack the folders installers use. Sessions, chats and a CLI's own
+    // `#!/usr/bin/env node` must see the same folders detection searches (ADR 0021).
     if let Some(path) = provider::search_path() {
         // SAFETY: first thing in `run`, before Tauri or anything else starts another thread.
         unsafe { std::env::set_var("PATH", path) };
