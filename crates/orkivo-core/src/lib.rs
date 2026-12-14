@@ -6,6 +6,7 @@ pub mod archive_preview;
 pub mod chat_permission;
 pub mod cli_chat;
 pub mod dbhub;
+pub mod engine;
 pub mod host;
 pub mod inventory;
 pub mod mcp_servers;
@@ -58,6 +59,8 @@ pub enum Error {
     /// The OS credential store is missing or refused access. There is no plaintext fallback.
     CredentialStore(String),
     Busy,
+    /// The installed CLI is older than Orkivo supports (ADR 0024).
+    Unsupported(String),
 }
 
 impl Error {
@@ -74,6 +77,7 @@ impl Error {
             Error::Io(_) => "IO",
             Error::CredentialStore(_) => "CREDENTIAL_STORE_UNAVAILABLE",
             Error::Busy => "BUSY",
+            Error::Unsupported(_) => "UNSUPPORTED",
         }
     }
 }
@@ -86,7 +90,8 @@ impl fmt::Display for Error {
             | Error::ExecutableUntrusted(m)
             | Error::Storage(m)
             | Error::Io(m)
-            | Error::CredentialStore(m) => f.write_str(m),
+            | Error::CredentialStore(m)
+            | Error::Unsupported(m) => f.write_str(m),
             Error::Busy => f.write_str("something is still running; wait for it or stop it"),
             Error::NotFound => f.write_str("not found"),
             Error::ExecutableChanged => {

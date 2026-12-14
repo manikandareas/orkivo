@@ -2369,6 +2369,13 @@ pub fn run() {
             if let Ok(executable) = std::env::current_exe() {
                 cli_chat::configure_permission_helper(&executable);
             }
+            // End what provider engines left running when Orkivo last crashed (ADR 0024).
+            #[cfg(unix)]
+            {
+                use orkivo_core::engine::wire::registry;
+                let path = registry::path(&dir);
+                std::thread::spawn(move || registry::sweep(&path));
+            }
             // One-time removal of the API key saved by the removed API-key chat (ADR 0020).
             let marker = dir.join("legacy-api-key-removed");
             if !marker.exists() {

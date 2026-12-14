@@ -3097,6 +3097,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "keyring",
+ "libc",
  "portable-pty",
  "rcgen",
  "rustix",
@@ -3112,6 +3113,7 @@ dependencies = [
  "tokio-util",
  "uuid",
  "which",
+ "windows-sys 0.61.2",
  "zip",
 ]
 
