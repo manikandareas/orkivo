@@ -36,7 +36,7 @@ pub fn login_args(kind: ProviderKind) -> &'static [&'static str] {
 /// The download half of the installer: curl, or wget where curl is missing (stock Ubuntu
 /// desktop ships wget only). Both refuse anything but HTTPS, redirects included.
 fn fetcher(path: Option<&std::ffi::OsStr>, url: &str) -> Result<Command> {
-    let find = |name: &str| which::which_in(name, path, std::env::temp_dir()).ok();
+    let find = |name: &str| which::which_in(name, path, crate::work_dir()).ok();
     if let Some(curl) = find("curl") {
         let mut c = Command::new(curl);
         c.args(["-fsSL", "--proto", "=https", "--tlsv1.2", url]);
@@ -53,7 +53,7 @@ fn fetcher(path: Option<&std::ffi::OsStr>, url: &str) -> Result<Command> {
 }
 
 fn find_shell(path: Option<&std::ffi::OsStr>, shell: &str) -> Result<PathBuf> {
-    which::which_in(shell, path, std::env::temp_dir()).map_err(|_| {
+    which::which_in(shell, path, crate::work_dir()).map_err(|_| {
         Error::InvalidInput(format!(
             "installing needs {shell}; install it with your system's package manager, then try again"
         ))
@@ -135,12 +135,12 @@ impl Run {
         if let Some(home) = home {
             env.push((kind.home_env(), home));
         }
-        Self::terminal(&argv, &env, &[kind.home_env()])
+        Self::terminal(&argv, &env, kind.cleared_env())
     }
 
     fn terminal(argv: &[String], env: &[(&str, &str)], remove: &[&str]) -> Result<Run> {
         // 1000 columns: a long sign-in link is never wrapped onto two lines.
-        let p = pty::spawn(argv, &std::env::temp_dir(), env, remove, 40, 1000)?;
+        let p = pty::spawn(argv, &crate::work_dir(), env, remove, 40, 1000)?;
         let (tx, rx) = mpsc::channel();
         let input: Input = Arc::new(Mutex::new(Some(p.writer)));
         let screen = Screen {

@@ -85,6 +85,7 @@ let accounts: unknown[] = [];
 let sshHosts: { id: string; name: string; destination: string; port: number | null }[] = [];
 // The confirmed CLI is gone (e.g. removed by its updater) until it is confirmed again.
 let cliGone = false;
+let cliOld = false;
 // Holds `chat_skills` until released; `chat_permission` fails this many times first.
 let skillsGate: Promise<void> | null = null;
 let permissionFailures = 0;
@@ -108,6 +109,7 @@ beforeEach(() => {
   ];
   sshHosts = [];
   cliGone = false;
+  cliOld = false;
   skillsGate = null;
   permissionFailures = 0;
   permissionsRefused = 0;
@@ -174,6 +176,10 @@ beforeEach(() => {
       case "remote_hosts":
       case "shared_sessions":
         return [];
+      case "install_provider":
+        cliOld = false;
+        (args as { onLine: { onmessage: (l: string) => void } }).onLine.onmessage("Installing the latest version");
+        return { kind: "claudeCode", detection: { status: "found" } };
       case "confirm_executable":
         if (mockConfirmError) throw mockConfirmError;
         cliGone = false;
@@ -388,7 +394,7 @@ beforeEach(() => {
         }
         return null;
       case "chat_files":
-        return ["src/App.tsx"];
+        return ["src/App.tsx", "docs/my notes.md"];
       case "chat_steer":
         steerTo?.({ kind: "steer", text: (args as { text: string }).text });
         return null;
@@ -409,6 +415,7 @@ beforeEach(() => {
       case "chat_send": {
         if (cliGone) throw cliGoneError;
         const { text, onEvent } = args as { text: string; onEvent: { onmessage: (e: unknown) => void } };
+        if (text.startsWith("old:") && cliOld) throw { code: "UNSUPPORTED", message: "Claude Code 1.0.0 is older than 2.1.332, the oldest version Orkivo supports. Update it, then try again." };
         if (text === "count") {
           onEvent.onmessage({ kind: "text", text: "1 2" });
           steerTo = (e) => onEvent.onmessage(e);
@@ -1322,6 +1329,21 @@ test("Accounts: a Codex login shows whether it is signed in, and signs in withou
   expect(await within(codex).findByText("signed in · plus")).toBeVisible();
 });
 
+test("Accounts: a sign-in reads again only the status of the account it signed in", async () => {
+  accounts = [...accounts, { id: "c2", providerKind: "codex", name: "cy", configDir: "/home/u/codex-cy", model: null, isDefault: false }];
+  const user = userEvent.setup();
+  render(<App />);
+  await openSettings("Accounts");
+  const codex = await screen.findByRole("list", { name: "Codex CLI accounts" });
+  await waitFor(() => expect(within(codex).getAllByText("not signed in")).toHaveLength(2));
+  const asked = (id: string) => calls.filter((c) => c.cmd === "account_status" && (c.args as { accountId: string }).accountId === id).length;
+  const [cx, cy] = [asked("c1"), asked("c2")];
+  await user.click(within(codex).getAllByRole("button", { name: /Sign in/ })[0]);
+  expect(await screen.findByText(/Signed in to cx/)).toBeVisible();
+  await waitFor(() => expect(asked("c1")).toBe(cx + 1));
+  expect(asked("c2")).toBe(cy);
+});
+
 test("Accounts: leaving the page cancels a sign-in still waiting for the browser", async () => {
   codexSignInWaits = true;
   const user = userEvent.setup();
@@ -1614,11 +1636,32 @@ test("Chats: Claude Code default login is preselected; the first message starts 
   await user.click(await within(files).findByRole("option", { name: "src/App.tsx" }));
   expect(calls.filter((c) => c.cmd === "chat_files").at(-1)?.args).toMatchObject({ query: "app" });
   expect(box).toHaveValue("see @src/App.tsx ");
+  // Picked with the cursor inside a word: the whole word becomes the path.
+  await user.clear(box);
+  await user.type(box, "see @app.tsx now{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}{ArrowLeft}");
+  await user.click(await within(await screen.findByRole("listbox", { name: "Files" })).findByRole("option", { name: "src/App.tsx" }));
+  expect(box).toHaveValue("see @src/App.tsx now");
+  // A path with a space is quoted.
+  await user.clear(box);
+  await user.type(box, "read @notes");
+  await user.click(await within(await screen.findByRole("listbox", { name: "Files" })).findByRole("option", { name: "docs/my notes.md" }));
+  expect(box).toHaveValue('read @"docs/my notes.md" ');
   // Esc closes the menu without changing the message.
   await user.clear(box);
   await user.type(box, "/{Escape}");
   expect(screen.queryByRole("listbox")).toBeNull();
   expect(box).toHaveValue("/");
+  // Leaving the box and coming back does not bring back a menu closed with Escape.
+  fireEvent.blur(box);
+  fireEvent.focus(box);
+  expect(screen.queryByRole("listbox")).toBeNull();
+  // Enter that ends an input method's composition (WebKit: key 229) does not send.
+  const sent = () => calls.filter((c) => c.cmd === "chat_send" || c.cmd === "chat_create").length;
+  const before = sent();
+  fireEvent.keyDown(box, { key: "Enter", keyCode: 229 });
+  expect(sent()).toBe(before);
+  fireEvent.keyDown(box, { key: "Enter" });
+  await waitFor(() => expect(sent()).toBe(before + 1));
   await user.clear(box);
   // Claude chats have the same permission modes and Plan as Codex chats.
   expect(screen.getByRole("combobox", { name: "Permissions" })).toHaveValue("approval-required");
@@ -1665,7 +1708,7 @@ test("Chats: Claude Code default login is preselected; the first message starts 
   await user.type(screen.getByRole("textbox", { name: "Message" }), "/memory{Enter}");
   await user.type(await screen.findByRole("textbox", { name: "Project memory" }), "Use metric units.");
   await user.click(screen.getByRole("button", { name: "Save" }));
-  expect(calls.find((c) => c.cmd === "chat_memory_set")?.args).toEqual({ id: "c1", content: "Use metric units." });
+  expect(calls.find((c) => c.cmd === "chat_memory_set")?.args).toEqual({ id: "c1", read: { file: "/home/u/skills/tidy/CLAUDE.md", content: "" }, content: "Use metric units." });
   expect(await screen.findByText(/New replies in this folder use it/)).toBeVisible();
   await user.click(screen.getByRole("button", { name: "Close" }));
   // AskUserQuestion shows as questions to pick from (or write), sent back with Submit.
@@ -1673,6 +1716,14 @@ test("Chats: Claude Code default login is preselected; the first message starts 
   const form = await screen.findByRole("alertdialog", { name: "The AI has questions" });
   const submit = within(form).getByRole("button", { name: "Submit" });
   expect(submit).toBeDisabled();
+  // While the reply runs, nothing in the model picker can be changed (the app would refuse it).
+  await user.click(chatRegion().getByRole("button", { name: /^Model:/ }));
+  const picker = await screen.findByRole("dialog", { name: "Account and model" });
+  const choices = within(within(picker).getByRole("radiogroup", { name: "Model" })).getAllByRole("radio");
+  const others = choices.filter((r) => r.getAttribute("aria-checked") === "false");
+  expect(others.length).toBeGreaterThan(0);
+  expect(others.every((r) => (r as HTMLButtonElement).disabled)).toBe(true);
+  await user.keyboard("{Escape}");
   await user.click(within(form).getByRole("button", { name: /Postgres/ }));
   await user.click(within(form).getByRole("button", { name: "users" }));
   await user.type(within(form).getByRole("textbox", { name: "Other answer: Which tables?" }), "logs");
@@ -1688,6 +1739,30 @@ test("Chats: Claude Code default login is preselected; the first message starts 
   expect(within(run).getByRole("button", { name: "Allow in this session" })).toBeVisible();
   await user.click(within(leave).getByRole("button", { name: "Allow" }));
   await user.click(within(run).getByRole("button", { name: "Deny" }));
+});
+
+test("A chat whose CLI is too old keeps the message and offers the update", async () => {
+  documentsDir = "/home/u/Documents";
+  localStorage.removeItem("orkivo.chats.open");
+  cliOld = true;
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(within(screen.getByRole("navigation", { name: "Main" })).getByRole("button", { name: "Chats" }));
+  await user.type(screen.getByRole("textbox", { name: "Message" }), "hi{Enter}");
+  await screen.findByRole("tab", { name: "hi" });
+  const box = () => screen.getByRole("textbox", { name: "Message" });
+  await user.type(box(), "old: again{Enter}");
+  expect(await screen.findByText(/older than 2\.1\.332/)).toBeVisible();
+  expect(box()).toHaveValue("old: again");
+  await user.click(screen.getByRole("button", { name: "Update Claude Code" }));
+  const ask = await screen.findByRole("alertdialog", { name: "Update Claude Code?" });
+  expect(ask).toHaveTextContent("curl -fsSL https://claude.ai/install.sh | bash");
+  await user.click(within(ask).getByRole("button", { name: "Update" }));
+  await waitFor(() => expect(calls.some((c) => c.cmd === "confirm_executable" && (c.args as { kind: string }).kind === "claudeCode")).toBe(true));
+  expect(calls.find((c) => c.cmd === "install_provider")?.args).toMatchObject({ kind: "claudeCode" });
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Update Claude Code" })).toBeNull());
+  await user.click(screen.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(calls.filter((c) => c.cmd === "chat_send").at(-1)?.args).toMatchObject({ text: "old: again" }));
 });
 
 test("A chat keeps its draft across tabs, waits for skills on Enter, and a refused answer can be sent again", async () => {
@@ -1913,14 +1988,24 @@ test("Chats: a new chat starts with the model and reasoning picked in its one ch
   // Only one picker in the composer.
   expect(screen.getAllByRole("button", { name: /^Model:/ })).toHaveLength(1);
   await user.click(screen.getByRole("button", { name: /^Model:/ }));
+  // One Tab stop per group, the chosen option; arrow keys move through the rest.
+  const models = await screen.findByRole("radiogroup", { name: "Model" });
+  const radios = within(models).getAllByRole("radio");
+  expect(radios.filter((r) => r.tabIndex === 0)).toHaveLength(1);
+  radios[0].focus();
+  await user.keyboard("{ArrowDown}");
+  expect(radios[1]).toHaveFocus();
+  await user.keyboard("{End}");
+  expect(radios.at(-1)).toHaveFocus();
   // A model with reasoning levels keeps the picker open for them.
   await user.click(await screen.findByRole("radio", { name: /^opus/ }));
   const reasoning = await screen.findByRole("radiogroup", { name: "Reasoning" });
   await user.click(within(reasoning).getByRole("radio", { name: /^Extra high/ }));
   expect(screen.getByRole("button", { name: /^Model:/ })).toHaveTextContent("opusExtra high");
   await user.type(screen.getByRole("textbox", { name: "Message" }), "hi{Enter}");
-  await waitFor(() => expect(calls.find((c) => c.cmd === "chat_create")?.args).toMatchObject({ model: "opus" }));
-  await waitFor(() => expect(calls.find((c) => c.cmd === "chat_set_effort")?.args).toEqual({ id: "c1", effort: "xhigh" }));
+  // One call makes the chat with its settings, so none is left without them.
+  await waitFor(() => expect(calls.find((c) => c.cmd === "chat_create")?.args).toMatchObject({ model: "opus", effort: "xhigh", mcpOff: false }));
+  expect(calls.some((c) => c.cmd === "chat_set_effort")).toBe(false);
 });
 
 test("Chats: an account added in Settings can be picked when Chats is shown again", async () => {

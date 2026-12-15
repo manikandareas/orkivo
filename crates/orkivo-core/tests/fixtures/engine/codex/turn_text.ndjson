@@ -4,8 +4,10 @@
 {"type": "expect_outbound", "frame": {"method": "initialized"}}
 {"type": "expect_outbound", "frame": {"id": 2, "method": "thread/start", "params": {"cwd": "/data/chat"}}}
 {"type": "emit_inbound", "frame": {"id": 2, "result": {"thread": {"id": "t1"}, "model": "gpt-6.3-astra", "modelProvider": "openai"}}}
-{"type": "expect_outbound", "frame": {"id": 3, "method": "turn/start", "params": {"approvalPolicy": "untrusted", "approvalsReviewer": "user", "sandboxPolicy": {"type": "readOnly"}, "threadId": "t1", "input": [{"type": "text", "text": "Count the notes"}], "cwd": "/data/chat", "summary": "auto", "collaborationMode": {"mode": "default", "settings": {"model": "gpt-6.3-astra"}}}}}
-{"type": "emit_inbound", "frame": {"id": 3, "result": {"turn": {"id": "u1", "status": "inProgress"}}}}
+{"type": "expect_outbound", "frame": {"id": 3, "method": "config/read", "params": {"cwd": "/data/chat"}}}
+{"type": "emit_inbound", "frame": {"id": 3, "result": {"config": {"model": "gpt-6.3-astra"}, "origins": {}}}}
+{"type": "expect_outbound", "frame": {"id": 4, "method": "turn/start", "params": {"approvalPolicy": "untrusted", "approvalsReviewer": "user", "sandboxPolicy": {"type": "readOnly"}, "threadId": "t1", "input": [{"type": "text", "text": "Count the notes"}], "cwd": "/data/chat", "summary": "auto", "collaborationMode": {"mode": "default", "settings": {"model": "gpt-6.3-astra"}}}}}
+{"type": "emit_inbound", "frame": {"id": 4, "result": {"turn": {"id": "u1", "status": "inProgress"}}}}
 {"type": "emit_inbound", "frame": {"method": "turn/started", "params": {"threadId": "t1", "turn": {"id": "u1"}}}}
 {"type": "emit_inbound", "frame": {"method": "item/started", "params": {"threadId": "t1", "item": {"type": "agentMessage", "id": "m1", "text": ""}}}}
 {"type": "emit_inbound", "frame": {"method": "item/agentMessage/delta", "params": {"threadId": "t1", "itemId": "m1", "delta": "Let me "}}}

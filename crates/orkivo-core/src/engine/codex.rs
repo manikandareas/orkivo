@@ -5,13 +5,15 @@
 //! Ported from T3 Code (MIT, © 2026 T3 Tools Inc.; see THIRD_PARTY_LICENSES.md):
 //! `apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts`.
 use super::rpc::{Incoming, Rpc, RpcError};
-use super::{McpServer, RuntimeMode, TaskInfo, version, wire};
+use super::{
+    McpServer, RuntimeMode, TaskInfo, append_reply, approval_detail, chat_questions, version, wire,
+};
 use crate::cli_chat::{Chat, ChatEvent, Message, PENDING, SteerRx, Step, TokenUsage};
 use crate::provider::ProviderKind;
 use crate::storage::Store;
 use crate::{Error, Result};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
@@ -24,11 +26,7 @@ const STOP_CALL: Duration = Duration::from_secs(10);
 /// An engine with no chat for this long is ended.
 const IDLE: Duration = Duration::from_secs(5 * 60);
 const TURN_LIMIT: Duration = Duration::from_secs(30 * 60);
-const MAX_REPLY: usize = 2 * 1024 * 1024;
 const MAX_STEPS: usize = 200;
-const DETAIL_CHARS: usize = 4000;
-/// Keys in the environment that would replace the account's own login.
-const API_KEYS: [&str; 3] = ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"];
 
 /// A running `codex app-server` for one login.
 pub struct Engine {
@@ -38,8 +36,11 @@ pub struct Engine {
     routes: Arc<Mutex<HashMap<String, mpsc::Sender<Incoming>>>>,
     /// Where `account/login/completed` goes while a sign-in waits for it.
     login: Login,
-    /// Threads open in this app-server, with the model each runs.
-    loaded: Mutex<HashMap<String, String>>,
+    /// Threads opened in this app-server: their background terminals live as long as it does.
+    loaded: Mutex<HashSet<String>>,
+    /// The loaded threads that stream their events here; a closed chat's thread leaves (it is
+    /// unsubscribed), its terminals stay with `loaded`.
+    subscribed: Mutex<HashSet<String>>,
     alive: Arc<AtomicBool>,
     used: Mutex<Instant>,
 }
@@ -69,7 +70,7 @@ pub async fn sign_in(
     home: Option<&str>,
     timeout: Duration,
     mut on_line: impl FnMut(String),
-    open: impl FnOnce(&str),
+    open: impl FnOnce(&str) -> bool,
 ) -> Result<()> {
     let cancel = {
         let mut running = SIGN_IN.lock().unwrap();
@@ -149,7 +150,7 @@ async fn running(home: Option<&str>, thread: &str) -> Option<Arc<Engine>> {
         .find(|((_, h), e)| {
             h.as_deref() == home
                 && e.alive.load(Ordering::SeqCst)
-                && e.loaded.lock().unwrap().contains_key(thread)
+                && e.loaded.lock().unwrap().contains(thread)
         })
         .map(|(_, e)| e.clone())
 }
@@ -191,6 +192,16 @@ pub async fn tasks(home: Option<&str>, thread: &str) -> Vec<TaskInfo> {
     match running(home, thread).await {
         Some(e) => e.terminals(thread).await,
         None => vec![],
+    }
+}
+
+/// The chat closed: its thread stops streaming to the engine (`thread/unsubscribe`, docs §8).
+/// Its background terminals keep running and stay listed (codex-cli 0.177.4, verified
+/// natively), so they still keep the engine; the next message resumes the thread.
+pub async fn unsubscribe(home: Option<&str>, thread: &str) -> Result<()> {
+    match running(home, thread).await {
+        Some(e) => e.unsubscribe(thread).await,
+        None => Ok(()),
     }
 }
 
@@ -241,15 +252,15 @@ impl Engine {
         let spec = wire::Spec {
             program,
             args: vec!["app-server".into()],
-            cwd: std::env::temp_dir(),
+            cwd: crate::work_dir(),
             env: home
                 .map(|h| vec![(ProviderKind::Codex.home_env().to_owned(), h.to_owned())])
                 .unwrap_or_default(),
             // Unset for the default login (docs §4.1); set again above for an account's folder.
-            env_remove: [ProviderKind::Codex.home_env()]
-                .into_iter()
-                .chain(API_KEYS)
-                .map(str::to_owned)
+            env_remove: ProviderKind::Codex
+                .cleared_env()
+                .iter()
+                .map(|v| (*v).to_owned())
                 .collect(),
             #[cfg(unix)]
             registry: wire::registry::configured(),
@@ -258,7 +269,19 @@ impl Engine {
         };
         let (process, out, inbound) = wire::spawn(&spec, None)?;
         let engine = Engine::connect(out, inbound, Some(process));
-        engine.handshake().await?;
+        if let Err(e) = engine.handshake().await {
+            // Why Codex did not answer (a bad config.toml, a refused flag) is on its stderr.
+            let why = match &engine.process {
+                Some(p) => p.last_words(Duration::from_secs(1)).await,
+                None => String::new(),
+            };
+            let why: String = why.chars().take(2000).collect();
+            return Err(match e {
+                Error::NotRunning if !why.is_empty() => Error::Io(why),
+                Error::Io(m) if !why.is_empty() => Error::Io(format!("{m}\n{why}")),
+                e => e,
+            });
+        }
         Ok(engine)
     }
 
@@ -285,6 +308,7 @@ impl Engine {
             routes,
             login,
             loaded: Mutex::default(),
+            subscribed: Mutex::default(),
             alive,
             used: Mutex::new(Instant::now()),
         }
@@ -324,8 +348,24 @@ impl Engine {
     }
 
     /// Whether a thread open here still runs a background terminal.
+    async fn unsubscribe(&self, thread: &str) -> Result<()> {
+        if !self.subscribed.lock().unwrap().remove(thread) {
+            return Ok(());
+        }
+        self.rpc
+            .request("thread/unsubscribe", json!({"threadId": thread}), STOP_CALL)
+            .await?;
+        Ok(())
+    }
+
+    /// A thread started, resumed or forked here: loaded, and streaming to this engine.
+    fn opened(&self, thread: &str) {
+        self.loaded.lock().unwrap().insert(thread.to_owned());
+        self.subscribed.lock().unwrap().insert(thread.to_owned());
+    }
+
     async fn has_terminals(&self) -> bool {
-        let threads: Vec<String> = self.loaded.lock().unwrap().keys().cloned().collect();
+        let threads: Vec<String> = self.loaded.lock().unwrap().iter().cloned().collect();
         for thread in threads {
             if !self.terminals(&thread).await.is_empty() {
                 return true;
@@ -361,7 +401,7 @@ impl Engine {
         cancel: &CancellationToken,
         timeout: Duration,
         on_line: &mut impl FnMut(String),
-        open: impl FnOnce(&str),
+        open: impl FnOnce(&str) -> bool,
     ) -> Result<()> {
         let (tx, mut done) = mpsc::channel(4);
         *self.login.lock().unwrap() = Some(tx);
@@ -378,8 +418,12 @@ impl Engine {
                 let _ = self.request("account/login/cancel", json!({"loginId": id}), STOP_CALL).await;
                 return Err(Error::Io("Sign-in cancelled.".into()));
             }
+            // `open` checks the link before it opens it: one it refuses is neither shown nor waited for.
+            if !open(url) {
+                let _ = self.request("account/login/cancel", json!({"loginId": id}), STOP_CALL).await;
+                return Err(Error::Io("Codex gave a sign-in link that is not on OpenAI's or ChatGPT's site.".into()));
+            }
             on_line(format!("Sign in in your browser: {url}"));
-            open(url);
             let limit = tokio::time::sleep(timeout);
             tokio::pin!(limit);
             loop {
@@ -474,8 +518,7 @@ impl Engine {
             .as_str()
             .ok_or_else(|| Error::Io("Codex did not fork the conversation.".into()))?
             .to_owned();
-        let model = forked["model"].as_str().unwrap_or_default().to_owned();
-        self.loaded.lock().unwrap().insert(id.clone(), model);
+        self.opened(&id);
         Ok(id)
     }
 
@@ -497,34 +540,52 @@ impl Engine {
     // shortcut: a Codex without `thread/backgroundTerminals/*` lists nothing here (Stop during
     // a reply still ends its commands); track `item/*` commands if such a Codex is supported.
     async fn terminals(&self, thread: &str) -> Vec<TaskInfo> {
-        let Ok(list) = self
-            .rpc
-            .request(
-                "thread/backgroundTerminals/list",
-                json!({"threadId": thread}),
-                STOP_CALL,
-            )
+        self.all_terminals(thread)
             .await
-        else {
-            return vec![];
-        };
-        list["data"]
-            .as_array()
             .into_iter()
-            .flatten()
-            .filter_map(|t| {
-                Some(TaskInfo {
-                    id: t["processId"].as_str()?.chars().take(128).collect(),
-                    label: t["command"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(300)
-                        .collect(),
-                })
+            .map(|t| TaskInfo {
+                id: t.process.chars().take(128).collect(),
+                label: t.command.chars().take(300).collect(),
             })
-            .take(100)
             .collect()
+    }
+
+    /// Every background terminal of the thread, page by page (`nextCursor`), at most
+    /// `MAX_TERMINALS`; an error (a build without the API) lists none.
+    async fn all_terminals(&self, thread: &str) -> Vec<Terminal> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut params = json!({"threadId": thread});
+            if let Some(c) = &cursor {
+                params["cursor"] = json!(c);
+            }
+            let Ok(page) = self
+                .rpc
+                .request("thread/backgroundTerminals/list", params, STOP_CALL)
+                .await
+            else {
+                return out;
+            };
+            for t in page["data"].as_array().into_iter().flatten() {
+                // Passed back to `terminate`: only the string ids Codex hands out.
+                if let Some(process) = t["processId"].as_str() {
+                    out.push(Terminal {
+                        item: t["itemId"].as_str().unwrap_or_default().to_owned(),
+                        process: process.to_owned(),
+                        command: t["command"].as_str().unwrap_or_default().to_owned(),
+                    });
+                }
+            }
+            cursor = page["nextCursor"]
+                .as_str()
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned);
+            if cursor.is_none() || out.len() >= MAX_TERMINALS {
+                out.truncate(MAX_TERMINALS);
+                return out;
+            }
+        }
     }
 
     async fn stop_terminals(&self, thread: &str, process: Option<&str>) -> Result<()> {
@@ -544,10 +605,10 @@ impl Engine {
 
     /// The chat's thread in this engine, resumed if the chat has one, otherwise started; with
     /// the model it runs.
-    async fn thread(&self, chat: &mut Chat) -> Result<(String, String)> {
+    async fn thread(&self, chat: &mut Chat) -> Result<(String, bool)> {
         if let Some(id) = chat.session.clone() {
-            if let Some(model) = self.loaded.lock().unwrap().get(&id) {
-                return Ok((id, model.clone()));
+            if self.subscribed.lock().unwrap().contains(&id) {
+                return Ok((id, false));
             }
             match self
                 .rpc
@@ -558,16 +619,11 @@ impl Engine {
                 )
                 .await
             {
-                Ok(resumed) => {
-                    let model = resumed["model"].as_str().unwrap_or_default().to_owned();
-                    self.loaded
-                        .lock()
-                        .unwrap()
-                        .insert(id.clone(), model.clone());
-                    return Ok((id, model));
+                Ok(_) => {
+                    self.opened(&id);
+                    return Ok((id, false));
                 }
-                // shortcut: a thread Codex no longer has restarts without history; prepend the
-                // chat recap here too if users miss it.
+                // A thread Codex no longer has: a new one, which the turn gives a recap.
                 Err(RpcError::Remote { .. }) => {}
                 Err(e) => return Err(e.into()),
             }
@@ -581,13 +637,9 @@ impl Engine {
             .as_str()
             .ok_or_else(|| Error::Io("Codex did not start a conversation.".into()))?
             .to_owned();
-        let model = started["model"].as_str().unwrap_or_default().to_owned();
-        self.loaded
-            .lock()
-            .unwrap()
-            .insert(id.clone(), model.clone());
+        self.opened(&id);
         chat.session = Some(id.clone());
-        Ok((id, model))
+        Ok((id, true))
     }
 
     /// Runs one reply in the chat's thread, streaming it to `emit` and into `reply`. `text`
@@ -599,14 +651,19 @@ impl Engine {
         &self,
         chat: &mut Chat,
         text: Option<&str>,
-        skills: &[(String, PathBuf)],
+        skills: &[(String, String)],
         cancel: &CancellationToken,
         steer: &mut SteerRx,
         reply: &mut Message,
         emit: &mut impl FnMut(ChatEvent),
     ) -> Result<()> {
         self.touch();
-        let (thread, thread_model) = self.thread(chat).await?;
+        let stopped = || Error::Io("Stopped.".into());
+        let (thread, new) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(stopped()),
+            t = self.thread(chat) => t?,
+        };
         let (tx, rx) = mpsc::channel(256);
         let _route = Route::add(&self.routes, &thread, tx);
         let mut st = TurnState::default();
@@ -621,7 +678,16 @@ impl Engine {
         };
         let mut params = mode_params(chat.runtime_mode);
         params["threadId"] = json!(thread);
-        params["input"] = turn_input(text, skills);
+        // A new thread for a chat with earlier messages (also one Codex could not resume)
+        // learns them first.
+        let text = match new
+            .then(|| crate::cli_chat::recap_for_new_session(chat))
+            .flatten()
+        {
+            Some(recap) => format!("{recap}{text}"),
+            None => text.to_owned(),
+        };
+        params["input"] = turn_input(&text, skills);
         params["cwd"] = json!(chat.folder);
         params["summary"] = json!("auto");
         if !chat.model.is_empty() {
@@ -630,26 +696,55 @@ impl Engine {
         if !chat.effort.is_empty() {
             params["effort"] = json!(chat.effort);
         }
-        // Sent on every turn, so turning Plan off also ends it in Codex (as T3 Code does).
+        // Sent on every turn, so turning Plan off also ends it in Codex (as T3 Code does). It
+        // names a model, which the thread then keeps: "Account default" names the default.
         let model = if chat.model.is_empty() {
-            &thread_model
+            self.default_model(&chat.folder).await?
         } else {
-            &chat.model
+            chat.model.clone()
         };
-        if !model.is_empty() {
-            let mut settings = json!({"model": model});
-            if !chat.effort.is_empty() {
-                settings["reasoning_effort"] = json!(chat.effort);
-            }
-            params["collaborationMode"] = json!({
-                "mode": if chat.plan { "plan" } else { "default" },
-                "settings": settings,
-            });
+        let mut settings = json!({"model": model});
+        if !chat.effort.is_empty() {
+            settings["reasoning_effort"] = json!(chat.effort);
+        }
+        params["collaborationMode"] = json!({
+            "mode": if chat.plan { "plan" } else { "default" },
+            "settings": settings,
+        });
+        // Stopped before the message went out: nothing reached Codex.
+        if cancel.is_cancelled() {
+            return Err(stopped());
         }
         let started = self.rpc.request("turn/start", params, CALL).await?;
-        st.turn = started["turn"]["id"].as_str().map(str::to_owned);
+        // Without its id the turn's end could never be told apart from another's.
+        let Some(turn) = started["turn"]["id"].as_str() else {
+            return Err(Error::Io("Codex did not start the reply.".into()));
+        };
+        st.turn = Some(turn.to_owned());
         self.run_turn(&thread, chat, st, rx, cancel, steer, reply, emit)
             .await
+    }
+
+    /// The model a new thread in `cwd` gets: the effective config's, else Codex's default.
+    async fn default_model(&self, cwd: &str) -> Result<String> {
+        let config = self
+            .rpc
+            .request("config/read", json!({"cwd": cwd}), CALL)
+            .await?;
+        if let Some(m) = config["config"]["model"].as_str().filter(|m| !m.is_empty()) {
+            return Ok(m.to_owned());
+        }
+        let list = self.rpc.request("model/list", json!({}), CALL).await?;
+        list["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|m| m["isDefault"] == true)
+            .and_then(|m| m["model"].as_str().or(m["id"].as_str()))
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                Error::Io("Codex did not say which model to use; choose one for this chat.".into())
+            })
     }
 
     /// Reads a started turn to its end.
@@ -674,6 +769,36 @@ impl Engine {
                     let Some(msg) = msg else {
                         break Err(Error::Io("Codex stopped unexpectedly.".into()));
                     };
+                    // Codex reaches a steered message at its next step and records it as a
+                    // `userMessage` item (codex-cli 0.177.4, verified natively); output before that
+                    // item still belongs to the reply that was running. The reply splits there.
+                    if let Incoming::Notification { method, params } = &msg
+                        && method == "item/started"
+                        && params["item"]["type"] == "userMessage"
+                        && params["turnId"].as_str() == st.turn.as_deref()
+                        && st.steered.front().is_some_and(|t| *t == user_text(&params["item"]))
+                        && let Some(text) = st.steered.pop_front()
+                    {
+                        let turn = st.turn.clone();
+                        // Both parts belong to this turn: a revert goes before or after all of it.
+                        let done_part = std::mem::replace(reply, Message {
+                            role: "assistant".into(),
+                            ..Default::default()
+                        });
+                        chat.messages.push(Message {
+                            role: "assistant".into(),
+                            turn_id: turn.clone(),
+                            ..done_part
+                        });
+                        chat.messages.push(Message {
+                            role: "user".into(),
+                            text: text.clone(),
+                            turn_id: turn,
+                            ..Default::default()
+                        });
+                        emit(ChatEvent::Steer { text });
+                        continue;
+                    }
                     if let Some(done) = self.handle(msg, &mut st, reply, emit).await {
                         break done;
                     }
@@ -694,23 +819,7 @@ impl Engine {
                         .map(drop)
                         .map_err(Error::from);
                     if sent.is_ok() {
-                        // Both parts belong to this turn: a revert goes before or after all of it.
-                        let done_part = std::mem::replace(reply, Message {
-                            role: "assistant".into(),
-                            ..Default::default()
-                        });
-                        chat.messages.push(Message {
-                            role: "assistant".into(),
-                            turn_id: Some(turn.clone()),
-                            ..done_part
-                        });
-                        chat.messages.push(Message {
-                            role: "user".into(),
-                            text: text.clone(),
-                            turn_id: Some(turn),
-                            ..Default::default()
-                        });
-                        emit(ChatEvent::Steer { text });
+                        st.steered.push_back(text);
                     }
                     let _ = done.send(sent);
                 }
@@ -726,6 +835,28 @@ impl Engine {
         };
         // Questions still open are cancelled when their senders drop.
         forget(&st.asks);
+        // Messages Codex took but never reached (the turn was stopped first) stay in the chat
+        // as sent, after the reply, so nothing the user wrote disappears.
+        for text in std::mem::take(&mut st.steered) {
+            let done_part = std::mem::replace(
+                reply,
+                Message {
+                    role: "assistant".into(),
+                    ..Default::default()
+                },
+            );
+            chat.messages.push(Message {
+                role: "assistant".into(),
+                turn_id: st.turn.clone(),
+                ..done_part
+            });
+            chat.messages.push(Message {
+                role: "user".into(),
+                text: text.clone(),
+                ..Default::default()
+            });
+            emit(ChatEvent::Steer { text });
+        }
         // Idle time counts from the end of the turn, not its start.
         self.touch();
         if st.usage != TokenUsage::default() {
@@ -747,6 +878,15 @@ impl Engine {
             Incoming::Request { id, method, params } => (Some(id), method, params),
             Incoming::Notification { method, params } => (None, method, params),
         };
+        // A turn that was stopped can still send frames while it ends; they are not this reply's.
+        if let (Some(turn), Some(mine)) = (p["turnId"].as_str(), st.turn.as_deref())
+            && turn != mine
+        {
+            if let Some(id) = id {
+                let _ = refuse(&self.rpc, id, &method, true).await;
+            }
+            return None;
+        }
         if let Some(id) = id {
             self.ask(id, &method, &p, st, reply, emit);
             return None;
@@ -771,7 +911,7 @@ impl Engine {
                     Some("interrupted") => Err(Error::Io("Stopped.".into())),
                     _ => Err(Error::Io(
                         str_at("/turn/error/message")
-                            .map(str::to_owned)
+                            .map(|m| m.chars().take(2000).collect())
                             .or(st.failed.take())
                             .unwrap_or_else(|| "The reply failed.".into()),
                     )),
@@ -779,32 +919,41 @@ impl Engine {
             }
             "item/started" => self.item_started(&p["item"], st, reply, emit).await,
             "item/completed" if str_at("/item/type") == Some("fileChange") => {
+                // Its paths were kept for an approval of it, which cannot come any more.
+                if let Some(id) = str_at("/item/id") {
+                    st.changes.remove(id);
+                }
                 for path in changed_paths(&p["item"]) {
                     push_step(reply, emit, "edit", format!("Edited {}", file_name(&path)));
                 }
             }
             // A plan (Plan mode) streams like a message.
             "item/agentMessage/delta" | "item/plan/delta" => {
-                let delta = str_at("/delta").unwrap_or_default();
-                if reply.text.len() + delta.len() <= MAX_REPLY {
-                    reply.text.push_str(delta);
-                    emit(ChatEvent::Text { text: delta.into() });
+                let added = append_reply(&mut reply.text, str_at("/delta").unwrap_or_default());
+                if !added.is_empty() {
+                    emit(ChatEvent::Text { text: added.into() });
                 }
             }
             "thread/tokenUsage/updated" => {
                 // `last` is one model call; a reply can make several.
                 let last = &p["tokenUsage"]["last"];
                 let n = |k: &str| last[k].as_u64().unwrap_or(0);
-                st.usage.input += n("inputTokens");
-                st.usage.cached_input += n("cachedInputTokens");
-                st.usage.output += n("outputTokens");
-                st.usage.reasoning += n("reasoningOutputTokens");
+                // Saturating: a bogus count from the CLI must not panic the reply.
+                st.usage.input = st.usage.input.saturating_add(n("inputTokens"));
+                st.usage.cached_input =
+                    st.usage.cached_input.saturating_add(n("cachedInputTokens"));
+                st.usage.output = st.usage.output.saturating_add(n("outputTokens"));
+                st.usage.reasoning = st
+                    .usage
+                    .reasoning
+                    .saturating_add(n("reasoningOutputTokens"));
             }
             "error" => {
                 let message = str_at("/error/message").unwrap_or("Codex reported an error.");
                 if p["willRetry"].as_bool() == Some(true) {
+                    let short: String = message.chars().take(200).collect();
                     emit(ChatEvent::Waiting {
-                        text: Some(format!("Codex is trying again ({message})")),
+                        text: Some(format!("Codex is trying again ({short})")),
                     });
                 } else {
                     st.failed = Some(message.chars().take(2000).collect());
@@ -883,7 +1032,12 @@ impl Engine {
         reply: &mut Message,
         emit: &mut impl FnMut(ChatEvent),
     ) {
-        let detail = |text: String| text.chars().take(DETAIL_CHARS).collect::<String>();
+        let why = |p: &Value| {
+            p["reason"]
+                .as_str()
+                .map(|r| format!("\n\nWhy: {r}"))
+                .unwrap_or_default()
+        };
         let (tool, step, detail, questions) = match method {
             "item/commandExecution/requestApproval" | "execCommandApproval" => {
                 let command = match &p["command"] {
@@ -894,17 +1048,14 @@ impl Engine {
                         .join(" "),
                     other => other.as_str().unwrap_or_default().to_owned(),
                 };
-                let mut text = command.clone();
-                if let Some(reason) = p["reason"].as_str() {
-                    text.push_str(&format!("\n\nWhy: {reason}"));
-                }
+                let mut notes = why(p);
                 if let Some(cwd) = p["cwd"].as_str() {
-                    text.push_str(&format!("\nIn: {cwd}"));
+                    notes.push_str(&format!("\nIn: {cwd}"));
                 }
                 (
                     "Command",
                     step("command", format!("Run {command}")),
-                    detail(text),
+                    approval_detail(&command, &notes),
                     None,
                 )
             }
@@ -916,45 +1067,33 @@ impl Engine {
                 if let Some(changes) = p["fileChanges"].as_object() {
                     paths.extend(changes.keys().cloned());
                 }
-                let mut text = paths.join("\n");
-                if let Some(reason) = p["reason"].as_str() {
-                    text.push_str(&format!("\n\nWhy: {reason}"));
-                }
-                ("Edit", step("edit", "Edit files"), detail(text), None)
+                let detail = approval_detail(&paths.join("\n"), &why(p));
+                ("Edit", step("edit", "Edit files"), detail, None)
             }
             "item/permissions/requestApproval" => {
-                let mut text = serde_json::to_string_pretty(&p["permissions"]).unwrap_or_default();
-                if let Some(reason) = p["reason"].as_str() {
-                    text.push_str(&format!("\n\nWhy: {reason}"));
-                }
+                let permissions =
+                    serde_json::to_string_pretty(&p["permissions"]).unwrap_or_default();
                 (
                     "Permissions",
                     step("tool", "Use more permissions"),
-                    detail(text),
+                    approval_detail(&permissions, &why(p)),
                     None,
                 )
             }
             "item/tool/requestUserInput" => {
-                let questions: Vec<Value> = p["questions"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|q| {
-                        json!({
-                            "question": q["question"],
-                            "header": q["header"],
-                            "multiSelect": false,
-                            "options": q["options"].as_array().map(|o| o.iter().map(|o| json!({
-                                "label": o["label"], "description": o["description"],
-                            })).collect::<Vec<_>>()),
-                        })
-                    })
-                    .collect();
+                let Some(questions) = chat_questions(&p["questions"]) else {
+                    let label = "Codex asked more than a chat can show; Orkivo declined it.";
+                    push_step(reply, emit, "tool", label.into());
+                    let rpc = self.rpc.clone();
+                    let method = method.to_owned();
+                    tokio::spawn(async move { refuse(&rpc, id, &method, false).await });
+                    return;
+                };
                 (
                     "Question",
                     step("tool", "Answer a question"),
                     String::new(),
-                    Some(Value::from(questions)),
+                    Some(questions),
                 )
             }
             _ => {
@@ -1012,29 +1151,16 @@ impl Engine {
                 )
                 .await;
         }
-        if let Ok(list) = self
-            .rpc
-            .request(
-                "thread/backgroundTerminals/list",
-                json!({"threadId": thread}),
-                STOP_CALL,
-            )
-            .await
-        {
-            for t in list["data"].as_array().into_iter().flatten() {
-                if t["itemId"]
-                    .as_str()
-                    .is_some_and(|i| st.commands.contains(i))
-                {
-                    let _ = self
-                        .rpc
-                        .request(
-                            "thread/backgroundTerminals/terminate",
-                            json!({"threadId": thread, "processId": t["processId"]}),
-                            STOP_CALL,
-                        )
-                        .await;
-                }
+        for t in self.all_terminals(thread).await {
+            if st.commands.contains(&t.item) {
+                let _ = self
+                    .rpc
+                    .request(
+                        "thread/backgroundTerminals/terminate",
+                        json!({"threadId": thread, "processId": t.process}),
+                        STOP_CALL,
+                    )
+                    .await;
             }
         }
         let ended = async {
@@ -1072,6 +1198,30 @@ struct TurnState {
     answering: Vec<tokio::task::JoinHandle<()>>,
     failed: Option<String>,
     usage: TokenUsage,
+    /// Steered messages Codex took but has not reached yet, oldest first.
+    steered: VecDeque<String>,
+}
+
+/// How many background terminals of one thread Orkivo lists or looks through.
+const MAX_TERMINALS: usize = 100;
+
+/// One of a thread's background terminals.
+struct Terminal {
+    /// The command item that started it.
+    item: String,
+    process: String,
+    command: String,
+}
+
+/// The text of a `userMessage` item.
+fn user_text(item: &Value) -> String {
+    item["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Keeps a thread's frames coming to one turn; removed when the turn ends.
@@ -1115,9 +1265,11 @@ async fn route(
             }
             continue;
         }
-        let to = params
-            .get("threadId")
-            .and_then(Value::as_str)
+        // The legacy approvals (`execCommandApproval`, `applyPatchApproval`) name the thread
+        // `conversationId`.
+        let to = ["threadId", "conversationId"]
+            .iter()
+            .find_map(|k| params.get(*k).and_then(Value::as_str))
             .and_then(|t| routes.lock().unwrap().get(t).cloned());
         let unsent = match to {
             Some(tx) => tx.send(msg).await.err().map(|e| e.0),
@@ -1193,7 +1345,7 @@ async fn refuse(rpc: &Rpc, id: Value, method: &str, cancel: bool) -> Result<()> 
 }
 
 /// `turn/start` input: the text, then each Skill the user picked (`UserInput::Skill`).
-fn turn_input(text: &str, skills: &[(String, PathBuf)]) -> Value {
+fn turn_input(text: &str, skills: &[(String, String)]) -> Value {
     let mut input = vec![json!({"type": "text", "text": text})];
     input.extend(
         skills
@@ -1240,6 +1392,8 @@ fn changed_paths(item: &Value) -> Vec<String> {
 }
 
 fn file_name(path: &str) -> &str {
+    // `dir/` names `dir`, not "".
+    let path = path.trim_end_matches(['/', '\\']);
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
@@ -1266,10 +1420,7 @@ mod tests {
 
     #[test]
     fn skills_follow_the_text() {
-        let input = turn_input(
-            "$tdd go",
-            &[("tdd".into(), PathBuf::from("/s/tdd/SKILL.md"))],
-        );
+        let input = turn_input("$tdd go", &[("tdd".into(), "/s/tdd/SKILL.md".into())]);
         assert_eq!(
             input,
             json!([
@@ -1482,23 +1633,27 @@ mod tests {
             "\n",
             r#"{"type": "emit_inbound", "frame": {"id": 1, "result": {"thread": {"id": "t1"}, "model": "m"}}}"#,
             "\n",
-            r#"{"type": "expect_outbound", "frame": {"id": 2, "method": "turn/start", "params": "<any>"}}"#,
+            r#"{"type": "expect_outbound", "frame": {"id": 2, "method": "config/read", "params": {"cwd": "/data/chat"}}}"#,
             "\n",
-            r#"{"type": "emit_inbound", "frame": {"id": 2, "result": {"turn": {"id": "u1"}}}}"#,
+            r#"{"type": "emit_inbound", "frame": {"id": 2, "result": {"config": {"model": "m"}, "origins": {}}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 3, "method": "turn/start", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 3, "result": {"turn": {"id": "u1"}}}}"#,
             "\n",
             r#"{"type": "emit_inbound", "frame": {"id": 0, "method": "item/commandExecution/requestApproval", "params": {"threadId": "t1", "turnId": "u1", "itemId": "c1", "command": "rm -rf build"}}}"#,
             "\n",
             r#"{"type": "expect_outbound", "frame": {"id": 0, "result": {"decision": "cancel"}}}"#,
             "\n",
-            r#"{"type": "expect_outbound", "frame": {"id": 3, "method": "turn/interrupt", "params": {"threadId": "t1", "turnId": "u1"}}}"#,
+            r#"{"type": "expect_outbound", "frame": {"id": 4, "method": "turn/interrupt", "params": {"threadId": "t1", "turnId": "u1"}}}"#,
             "\n",
             r#"{"type": "emit_inbound", "frame": {"id": 9, "method": "item/fileChange/requestApproval", "params": {"threadId": "t1", "turnId": "u1", "itemId": "f1"}}}"#,
             "\n",
-            r#"{"type": "emit_inbound", "frame": {"id": 3, "result": {}}}"#,
+            r#"{"type": "emit_inbound", "frame": {"id": 4, "result": {}}}"#,
             "\n",
-            r#"{"type": "expect_outbound", "frame": {"id": 4, "method": "thread/backgroundTerminals/list", "params": {"threadId": "t1"}}}"#,
+            r#"{"type": "expect_outbound", "frame": {"id": 5, "method": "thread/backgroundTerminals/list", "params": {"threadId": "t1"}}}"#,
             "\n",
-            r#"{"type": "emit_inbound", "frame": {"id": 4, "result": {"data": []}}}"#,
+            r#"{"type": "emit_inbound", "frame": {"id": 5, "result": {"data": []}}}"#,
             "\n",
             r#"{"type": "expect_outbound", "frame": {"id": 9, "result": {"decision": "cancel"}}}"#,
             "\n",
@@ -1519,15 +1674,326 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_legacy_approval_reaches_the_chat_by_its_conversation_id() {
+        let (e, server) = engine(concat!(
+            r#"{"type": "expect_outbound", "frame": {"id": 1, "method": "thread/start", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 1, "result": {"thread": {"id": "t1"}, "model": "m"}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 2, "method": "config/read", "params": {"cwd": "/data/chat"}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 2, "result": {"config": {"model": "m"}, "origins": {}}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 3, "method": "turn/start", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 3, "result": {"turn": {"id": "u1"}}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 0, "method": "execCommandApproval", "params": {"conversationId": "t1", "callId": "c1", "command": ["rm", "-rf", "build"], "cwd": "/data/chat", "parsedCmd": []}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 0, "result": {"decision": "abort"}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 4, "method": "turn/interrupt", "params": {"threadId": "t1", "turnId": "u1"}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 4, "result": {}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 5, "method": "thread/backgroundTerminals/list", "params": {"threadId": "t1"}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 5, "result": {"data": []}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u1", "status": "interrupted"}}}}"#,
+            "\n",
+        ));
+        let mut c = chat(None);
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let mut asked = None;
+        let (r, _, _) = turn(&e, &mut c, "clean up", &cancel, |ev| {
+            if let ChatEvent::Permission { step, .. } = ev {
+                asked = Some(step.label.clone());
+                stop.cancel();
+            }
+        })
+        .await;
+        assert_eq!(asked.as_deref(), Some("Run rm -rf build"));
+        assert_eq!(r.unwrap_err().to_string(), "Stopped.");
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn account_default_names_the_model_codex_would_pick_for_a_new_thread() {
+        let (e, server) = engine(concat!(
+            r#"{"type": "expect_outbound", "frame": {"id": 1, "method": "thread/start", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 1, "result": {"thread": {"id": "t1"}, "model": "m"}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 2, "method": "config/read", "params": {"cwd": "/data/chat"}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 2, "result": {"config": {"model": null}, "origins": {}}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 3, "method": "model/list", "params": {}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 3, "result": {"data": [{"model": "other", "isDefault": false}, {"model": "d1", "isDefault": true}]}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 4, "method": "turn/start", "params": {"approvalPolicy": "untrusted", "approvalsReviewer": "user", "sandboxPolicy": {"type": "readOnly"}, "threadId": "t1", "input": [{"type": "text", "text": "hi"}], "cwd": "/data/chat", "summary": "auto", "collaborationMode": {"mode": "plan", "settings": {"model": "d1"}}}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 4, "result": {"turn": {"id": "u1"}}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u1", "status": "completed"}}}}"#,
+            "\n",
+        ));
+        let mut c = chat(None);
+        c.plan = true;
+        let (r, _, _) = turn(&e, &mut c, "hi", &CancellationToken::new(), |_| {}).await;
+        r.unwrap();
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn frames_of_a_turn_that_is_still_ending_stay_out_of_the_next_reply() {
+        let (e, server) = engine(concat!(
+            r#"{"type": "expect_outbound", "frame": {"id": 1, "method": "thread/start", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 1, "result": {"thread": {"id": "t1"}, "model": "m"}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 2, "method": "config/read", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 2, "result": {"config": {"model": "m"}, "origins": {}}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 3, "method": "turn/start", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 3, "result": {"turn": {"id": "u2"}}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"method": "item/agentMessage/delta", "params": {"threadId": "t1", "turnId": "u1", "itemId": "old", "delta": "stale "}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 7, "method": "item/commandExecution/requestApproval", "params": {"threadId": "t1", "turnId": "u1", "itemId": "c0", "command": "rm -rf build"}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 7, "result": {"decision": "cancel"}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"method": "item/agentMessage/delta", "params": {"threadId": "t1", "turnId": "u2", "itemId": "new", "delta": "fresh"}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u2", "status": "completed"}}}}"#,
+            "\n",
+        ));
+        let mut c = chat(None);
+        let mut asked = false;
+        let (r, reply, _) = turn(&e, &mut c, "hi", &CancellationToken::new(), |ev| {
+            asked |= matches!(ev, ChatEvent::Permission { .. });
+        })
+        .await;
+        r.unwrap();
+        assert_eq!(reply.text, "fresh");
+        assert!(!asked, "an approval of the old turn was shown");
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_turn_codex_starts_without_an_id_fails_at_once_and_a_stopped_one_never_starts() {
+        let (e, server) = engine(concat!(
+            r#"{"type": "expect_outbound", "frame": {"id": 1, "method": "thread/start", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 1, "result": {"thread": {"id": "t1"}, "model": "m"}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 2, "method": "config/read", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 2, "result": {"config": {"model": "m"}, "origins": {}}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 3, "method": "turn/start", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 3, "result": {"turn": {}}}}"#,
+            "\n",
+        ));
+        let mut c = chat(None);
+        let (r, _, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            turn(&e, &mut c, "hi", &CancellationToken::new(), |_| {}),
+        )
+        .await
+        .expect("the turn waited for an end it could not recognize");
+        assert_eq!(r.unwrap_err().to_string(), "Codex did not start the reply.");
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        let (r, _, _) = turn(&e, &mut c, "again", &stopped, |_| {}).await;
+        assert_eq!(r.unwrap_err().to_string(), "Stopped.");
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_thread_codex_no_longer_has_restarts_with_a_recap() {
+        let (e, server) = engine(concat!(
+            r#"{"type": "expect_outbound", "frame": {"id": 1, "method": "thread/resume", "params": {"threadId": "gone", "cwd": "/data/chat", "excludeTurns": true}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 1, "error": {"code": -32600, "message": "thread not found"}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 2, "method": "thread/start", "params": {"cwd": "/data/chat", "model": "m"}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 2, "result": {"thread": {"id": "t2"}, "model": "m"}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 3, "method": "turn/start", "params": {"approvalPolicy": "untrusted", "approvalsReviewer": "user", "sandboxPolicy": {"type": "readOnly"}, "threadId": "t2", "input": [{"type": "text", "text": "Earlier conversation in this chat (continued in a new session, so you have no memory of it):\n\nUser: Budget is 5k\n\nAssistant: Noted.\n\n---\n\nAnd now?"}], "cwd": "/data/chat", "summary": "auto", "model": "m", "collaborationMode": {"mode": "default", "settings": {"model": "m"}}}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 3, "result": {"turn": {"id": "u1"}}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"method": "turn/completed", "params": {"threadId": "t2", "turn": {"id": "u1", "status": "completed"}}}}"#,
+            "\n",
+        ));
+        let mut c = chat(Some("gone"));
+        c.model = "m".into();
+        c.messages = vec![
+            Message {
+                role: "user".into(),
+                text: "Budget is 5k".into(),
+                ..Default::default()
+            },
+            Message {
+                role: "assistant".into(),
+                text: "Noted.".into(),
+                ..Default::default()
+            },
+            Message {
+                role: "user".into(),
+                text: "And now?".into(),
+                ..Default::default()
+            },
+        ];
+        let (r, _, _) = turn(&e, &mut c, "And now?", &CancellationToken::new(), |_| {}).await;
+        r.unwrap();
+        assert_eq!(c.session.as_deref(), Some("t2"));
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_closed_chats_thread_is_unsubscribed_keeps_its_terminals_and_resumes_later() {
+        let (e, server) = engine(concat!(
+            r#"{"type": "expect_outbound", "frame": {"id": 1, "method": "thread/start", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 1, "result": {"thread": {"id": "t1"}, "model": "m"}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 2, "method": "config/read", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 2, "result": {"config": {"model": "m"}, "origins": {}}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 3, "method": "turn/start", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 3, "result": {"turn": {"id": "u1"}}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u1", "status": "completed"}}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 4, "method": "thread/unsubscribe", "params": {"threadId": "t1"}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 4, "result": {"status": "unsubscribed"}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 5, "method": "thread/backgroundTerminals/list", "params": {"threadId": "t1"}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 5, "result": {"data": [{"itemId": "c1", "processId": "36895", "command": "npm run dev"}]}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 6, "method": "thread/resume", "params": {"threadId": "t1", "cwd": "/data/chat", "excludeTurns": true}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 6, "result": {"thread": {"id": "t1"}, "model": "m"}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 7, "method": "config/read", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 7, "result": {"config": {"model": "m"}, "origins": {}}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 8, "method": "turn/start", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 8, "result": {"turn": {"id": "u2"}}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u2", "status": "completed"}}}}"#,
+            "\n",
+        ));
+        let mut c = chat(None);
+        turn(
+            &e,
+            &mut c,
+            "Start the dev server",
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .0
+        .unwrap();
+        e.unsubscribe("t1").await.unwrap();
+        // Closing again sends nothing: it is no longer subscribed.
+        e.unsubscribe("t1").await.unwrap();
+        // Its terminal still keeps the engine (the reaper asks this).
+        assert!(e.has_terminals().await);
+        // The next message resumes the thread, which subscribes it again.
+        turn(&e, &mut c, "And now?", &CancellationToken::new(), |_| {})
+            .await
+            .0
+            .unwrap();
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn stop_ends_this_turns_commands_on_every_page_of_terminals() {
+        let (e, server) = engine(concat!(
+            r#"{"type": "expect_outbound", "frame": {"id": 1, "method": "thread/start", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 1, "result": {"thread": {"id": "t1"}, "model": "m"}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 2, "method": "config/read", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 2, "result": {"config": {"model": "m"}, "origins": {}}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 3, "method": "turn/start", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 3, "result": {"turn": {"id": "u1"}}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"method": "item/started", "params": {"threadId": "t1", "turnId": "u1", "item": {"type": "commandExecution", "id": "c1", "command": "npm run dev"}}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 4, "method": "turn/interrupt", "params": {"threadId": "t1", "turnId": "u1"}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 4, "result": {}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 5, "method": "thread/backgroundTerminals/list", "params": {"threadId": "t1"}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 5, "result": {"data": [{"itemId": "earlier", "processId": "111", "command": "vite"}, {"itemId": "odd", "processId": 7, "command": "x"}], "nextCursor": "p2"}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 6, "method": "thread/backgroundTerminals/list", "params": {"threadId": "t1", "cursor": "p2"}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 6, "result": {"data": [{"itemId": "c1", "processId": "222", "command": "npm run dev"}], "nextCursor": null}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 7, "method": "thread/backgroundTerminals/terminate", "params": {"threadId": "t1", "processId": "222"}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 7, "result": {"terminated": true}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u1", "status": "interrupted"}}}}"#,
+            "\n",
+        ));
+        let mut c = chat(None);
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let (r, _, _) = turn(&e, &mut c, "Run the dev server", &cancel, |ev| {
+            if matches!(ev, ChatEvent::Step { .. }) {
+                stop.cancel();
+            }
+        })
+        .await;
+        assert_eq!(r.unwrap_err().to_string(), "Stopped.");
+        server.finish().await;
+    }
+
+    #[test]
+    fn a_file_name_is_the_last_part_of_a_path() {
+        assert_eq!(file_name("src/app.rs"), "app.rs");
+        assert_eq!(file_name("C:\\x\\notes.md"), "notes.md");
+        assert_eq!(file_name("build/"), "build");
+    }
+
+    #[tokio::test]
     async fn a_turn_ends_at_once_when_the_app_server_exits() {
         let (e, server) = engine(concat!(
             r#"{"type": "expect_outbound", "frame": {"id": 1, "method": "thread/start", "params": "<any>"}}"#,
             "\n",
             r#"{"type": "emit_inbound", "frame": {"id": 1, "result": {"thread": {"id": "t1"}, "model": "m"}}}"#,
             "\n",
-            r#"{"type": "expect_outbound", "frame": {"id": 2, "method": "turn/start", "params": "<any>"}}"#,
+            r#"{"type": "expect_outbound", "frame": {"id": 2, "method": "config/read", "params": {"cwd": "/data/chat"}}}"#,
             "\n",
-            r#"{"type": "emit_inbound", "frame": {"id": 2, "result": {"turn": {"id": "u1"}}}}"#,
+            r#"{"type": "emit_inbound", "frame": {"id": 2, "result": {"config": {"model": "m"}, "origins": {}}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 3, "method": "turn/start", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 3, "result": {"turn": {"id": "u1"}}}}"#,
             "\n",
             r#"{"type": "runtime_exit"}"#,
         ));
@@ -1634,7 +2100,7 @@ mod tests {
             roles,
             [
                 ("user", "Count from 1 to 60", None),
-                ("assistant", "1\n2\n", Some("u3")),
+                ("assistant", "1\n2\n3\n", Some("u3")),
                 (
                     "user",
                     "Stop counting and reply with just: STEERED",
@@ -1700,7 +2166,8 @@ mod tests {
         let mut lines = Vec::new();
         let mut opened = Vec::new();
         e.sign_in(&none, long, &mut |l| lines.push(l), |u| {
-            opened.push(u.to_owned())
+            opened.push(u.to_owned());
+            true
         })
         .await
         .unwrap();
@@ -1716,7 +2183,7 @@ mod tests {
             }
         );
         let denied = e
-            .sign_in(&none, long, &mut |_| {}, |_| {})
+            .sign_in(&none, long, &mut |_| {}, |_| true)
             .await
             .unwrap_err();
         assert_eq!(denied.to_string(), "Login was denied.");
@@ -1724,10 +2191,42 @@ mod tests {
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
         let cancelled = e
-            .sign_in(&cancel, long, &mut |_| {}, |_| stop.cancel())
+            .sign_in(&cancel, long, &mut |_| {}, |_| {
+                stop.cancel();
+                true
+            })
             .await
             .unwrap_err();
         assert_eq!(cancelled.to_string(), "Sign-in cancelled.");
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_link_orkivo_refuses_is_cancelled_and_never_shown() {
+        let (e, server) = engine(concat!(
+            r#"{"type":"expect_outbound","frame":{"id":1,"method":"account/login/start","params":{"type":"chatgpt"}}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"id":1,"result":{"authUrl":"https://evil.example/login","loginId":"l7"}}}"#,
+            "\n",
+            r#"{"type":"expect_outbound","frame":{"id":2,"method":"account/login/cancel","params":{"loginId":"l7"}}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"id":2,"result":{}}}"#,
+            "\n",
+        ));
+        let mut lines = Vec::new();
+        let r = tokio::time::timeout(
+            Duration::from_secs(5),
+            e.sign_in(
+                &CancellationToken::new(),
+                Duration::from_secs(900),
+                &mut |l| lines.push(l),
+                |_| false,
+            ),
+        )
+        .await
+        .expect("the sign-in waited for a link nobody opened");
+        assert!(r.unwrap_err().to_string().contains("not on OpenAI"));
+        assert!(lines.iter().all(|l| !l.contains("evil")), "{lines:?}");
         server.finish().await;
     }
 
@@ -1748,7 +2247,8 @@ mod tests {
         let mut opened = Vec::new();
         let r = e
             .sign_in(&cancel, Duration::from_secs(60), &mut |_| {}, |u| {
-                opened.push(u.to_owned())
+                opened.push(u.to_owned());
+                true
             })
             .await;
         assert_eq!(r.unwrap_err().to_string(), "Sign-in cancelled.");
@@ -2058,6 +2558,7 @@ mod tests {
             .sign_in(&cancel, Duration::from_secs(60), &mut |_| {}, |url| {
                 link = url.to_owned();
                 stop.cancel();
+                true
             })
             .await;
         assert_eq!(r.unwrap_err().to_string(), "Sign-in cancelled.");
@@ -2070,7 +2571,8 @@ mod tests {
         let stop = again.clone();
         let r = e
             .sign_in(&again, Duration::from_secs(60), &mut |_| {}, |_| {
-                stop.cancel()
+                stop.cancel();
+                true
             })
             .await;
         assert_eq!(r.unwrap_err().to_string(), "Sign-in cancelled.");

@@ -37,6 +37,8 @@ export function Accounts({ providerSetup }: { providerSetup?: ReactNode }) {
   // The provider's own sign-in for one account; its output carries the link and any code prompt.
   const [signIn, setSignIn] = useState<{ account: Account; lines: string[] } | null>(null);
   const cancelled = useRef(false);
+  // Each Codex account's status is read again only after its own sign-in ended.
+  const [checked, setChecked] = useState<Record<string, number>>({});
   // A sign-in still running when the page closes would hold the provider's one sign-in slot.
   const running = useRef<ProviderKind | null>(null);
   useEffect(() => { running.current = signIn?.account.providerKind ?? null; });
@@ -57,7 +59,10 @@ export function Accounts({ providerSetup }: { providerSetup?: ReactNode }) {
       (line) => setSignIn((s) => s && { ...s, lines: [...s.lines, line].slice(-50) }))
       .then(() => setNote(`Signed in to ${account.name}.`),
         (e) => { if (!cancelled.current) setError(`Sign-in didn't finish: ${errorMessage(e)}`); })
-      .finally(() => setSignIn(null));
+      .finally(() => {
+        setSignIn(null);
+        setChecked((c) => ({ ...c, [account.id]: (c[account.id] ?? 1) + 1 }));
+      });
   };
   const cancelSignIn = () => {
     if (!signIn) return;
@@ -143,7 +148,7 @@ export function Accounts({ providerSetup }: { providerSetup?: ReactNode }) {
                     <li key={a.id} className="flex flex-wrap items-center gap-2 border bg-card p-2">
                       <span className="font-medium">{a.name}</span>
                       {a.isDefault && <Badge variant="secondary">default</Badge>}
-                      {a.providerKind === "codex" && <CodexSignedIn accountId={a.id} refresh={signIn ? 0 : 1} />}
+                      {a.providerKind === "codex" && <CodexSignedIn accountId={a.id} refresh={checked[a.id] ?? 1} />}
                       <span className="mr-auto break-all font-mono text-xs text-muted-foreground">{a.configDir}</span>
                       <Button size="sm" variant="outline" disabled={!!signIn} onClick={() => startSignIn(a)}>
                         <LogIn aria-hidden /> Sign in

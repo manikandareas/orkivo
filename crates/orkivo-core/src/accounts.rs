@@ -2,7 +2,7 @@
 //! (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`) and is created by the provider CLI itself.
 use crate::provider::ProviderKind;
 use crate::storage::{Store, validate_dir};
-use crate::{Error, Result};
+use crate::{Error, Result, plain_path};
 use serde::Serialize;
 
 #[derive(Debug, Serialize, sqlx::FromRow, PartialEq, Eq)]
@@ -39,9 +39,31 @@ fn check_model(model: Option<&str>) -> Result<Option<&str>> {
 
 impl Store {
     pub async fn list_accounts(&self) -> Result<Vec<Account>> {
-        Ok(sqlx::query_as("SELECT id, provider_kind, name, config_dir, model, is_default FROM accounts ORDER BY name COLLATE NOCASE")
+        let mut all: Vec<Account> = sqlx::query_as("SELECT id, provider_kind, name, config_dir, model, is_default FROM accounts ORDER BY name COLLATE NOCASE")
         .fetch_all(&self.pool)
-        .await?)
+        .await?;
+        // Accounts added before 0.5 were saved as `\\?\C:\…` on Windows.
+        for a in &mut all {
+            a.config_dir = plain_path(&a.config_dir).to_owned();
+        }
+        Ok(all)
+    }
+
+    /// The login folder of an account of `kind` (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`), as saved;
+    /// `None` for the provider's own login. Everything that starts a CLI for an account uses
+    /// this, so one folder is always the same string (Codex keeps one app-server per login).
+    pub async fn account_home(
+        &self,
+        kind: ProviderKind,
+        id: Option<&str>,
+    ) -> Result<Option<String>> {
+        let Some(id) = id else { return Ok(None) };
+        self.list_accounts()
+            .await?
+            .into_iter()
+            .find(|a| a.id == id && a.provider_kind == kind.as_str())
+            .map(|a| Some(a.config_dir))
+            .ok_or(Error::NotFound)
     }
 
     /// `config_dir` must already exist; the provider's first account becomes its default.
@@ -58,7 +80,8 @@ impl Store {
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(kind.as_str())
         .bind(name)
-        .bind(dir.to_string_lossy())
+        // Plain on Windows: CLIs started through cmd.exe refuse `\\?\C:\…`.
+        .bind(plain_path(&dir.to_string_lossy()))
         .bind(kind.as_str())
         .fetch_one(&self.pool)
         .await
@@ -114,6 +137,44 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_accounts_home_is_one_plain_string_for_every_caller() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("db.sqlite")).await.unwrap();
+        let dir = tmp.path().to_str().unwrap();
+        let a = store
+            .add_account(ProviderKind::Codex, "cx", dir)
+            .await
+            .unwrap();
+        let home = store
+            .account_home(ProviderKind::Codex, Some(&a.id))
+            .await
+            .unwrap();
+        assert_eq!(home, Some(a.config_dir.clone()));
+        assert_eq!(
+            store.account_home(ProviderKind::Codex, None).await.unwrap(),
+            None
+        );
+        assert!(matches!(
+            store
+                .account_home(ProviderKind::ClaudeCode, Some(&a.id))
+                .await,
+            Err(Error::NotFound)
+        ));
+        // As Windows saved it before: read back without the `\\?\` prefix.
+        sqlx::query("UPDATE accounts SET config_dir = ? WHERE id = ?")
+            .bind(r"\\?\C:\Users\a\.codex")
+            .bind(&a.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let home = store
+            .account_home(ProviderKind::Codex, Some(&a.id))
+            .await
+            .unwrap();
+        assert_eq!(home.as_deref(), Some(r"C:\Users\a\.codex"));
+    }
 
     #[tokio::test]
     async fn account_lifecycle() {

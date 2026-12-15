@@ -206,13 +206,12 @@ pub async fn codex_usage(_: &Store, _: &str) -> Result<CodexUsage> {
     ))
 }
 
-// The model list also runs on macOS; usage refresh stays Linux-only (ADR 0017).
-#[cfg(unix)]
+// The model list runs everywhere the engine does; usage refresh stays Linux-only (ADR 0017).
 mod codex {
     use super::*;
-    use crate::{engine::rpc::RpcError, provider::ProviderKind, storage::validate_dir};
+    use crate::{engine::rpc::RpcError, provider::ProviderKind};
     use serde_json::{Value, json};
-    use std::{path::Path, time::Duration};
+    use std::time::Duration;
     #[cfg(target_os = "linux")]
     use tokio::sync::Mutex;
 
@@ -224,10 +223,12 @@ mod codex {
         let _refresh = REFRESH
             .try_lock()
             .map_err(|_| Error::Conflict("Another Codex usage refresh is running.".into()))?;
-        let home = account_home(store, account_id).await?;
+        let home = store
+            .account_home(ProviderKind::Codex, Some(account_id))
+            .await?;
         let results = app_server(
             store,
-            Some(&home),
+            home.as_deref(),
             &["account/rateLimits/read", "account/usage/read"],
         )
         .await
@@ -251,10 +252,7 @@ mod codex {
 
     /// Models this Codex login can use, from the app-server `model/list` call (`None`: the provider's own login).
     pub(super) async fn models(store: &Store, account_id: Option<&str>) -> Result<Vec<ModelInfo>> {
-        let home = match account_id {
-            Some(id) => Some(account_home(store, id).await?),
-            None => None,
-        };
+        let home = store.account_home(ProviderKind::Codex, account_id).await?;
         let results = app_server(store, home.as_deref(), &["model/list"]).await?;
         let list = results[0]
             .as_ref()
@@ -264,10 +262,10 @@ mod codex {
             .iter()
             .filter(|model| !model["hidden"].as_bool().unwrap_or(false))
             .filter_map(|model| {
-                let id = model["model"].as_str().or_else(|| model["id"].as_str())?;
+                let id = listed_model(model["model"].as_str().or_else(|| model["id"].as_str()))?;
                 Some(ModelInfo {
                     id: id.into(),
-                    display_name: model["displayName"].as_str().unwrap_or(id).into(),
+                    display_name: display_name(model, id),
                     description: model_description(model),
                     is_default: model["isDefault"].as_bool().unwrap_or(false),
                     efforts: model["supportedReasoningEfforts"]
@@ -289,29 +287,16 @@ mod codex {
             .collect())
     }
 
-    async fn account_home(store: &Store, account_id: &str) -> Result<std::path::PathBuf> {
-        let account = store
-            .list_accounts()
-            .await?
-            .into_iter()
-            .find(|account| {
-                account.id == account_id && account.provider_kind == ProviderKind::Codex.as_str()
-            })
-            .ok_or(Error::NotFound)?;
-        validate_dir(&account.config_dir)
-    }
-
     const TIMED_OUT: &str = "Codex did not answer in time.";
 
     /// The result of each method, called in order on the login's Codex engine (ADR 0024), which
     /// chats share. `None`: Codex answered that method with an error.
     async fn app_server(
         store: &Store,
-        home: Option<&Path>,
+        home: Option<&str>,
         methods: &[&str],
     ) -> Result<Vec<Option<Value>>> {
-        let home = home.map(|h| h.to_string_lossy().into_owned());
-        let engine = crate::engine::codex::engine(store, home.as_deref()).await?;
+        let engine = crate::engine::codex::engine(store, home).await?;
         let mut results = Vec::new();
         for method in methods {
             // Codex 0.166+ rejects a request without `params`.
@@ -382,6 +367,24 @@ pub struct ModelInfo {
 pub struct EffortInfo {
     pub id: String,
     pub description: Option<String>,
+}
+
+/// A model id a CLI listed, when the chat could also use it: one it would refuse is left out.
+fn listed_model(id: Option<&str>) -> Option<&str> {
+    id.filter(|id| !id.is_empty())
+        .and_then(|id| crate::cli_chat::check_model(id).ok())
+}
+
+/// The name the picker shows for a model, bounded: it is CLI output.
+fn display_name(model: &serde_json::Value, id: &str) -> String {
+    let name = model["displayName"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or_default();
+    (if name.is_empty() { id } else { name })
+        .chars()
+        .take(100)
+        .collect()
 }
 
 /// A provider's model summary, trimmed and bounded: it is CLI output shown in the UI.
@@ -456,14 +459,12 @@ fn parse_claude_models(v: &serde_json::Value) -> Vec<ModelInfo> {
     list.iter()
         .filter(|m| m["value"] != "default")
         .filter_map(|m| {
-            let id = m["value"]
-                .as_str()
-                .filter(|id| !id.is_empty() && id.len() <= 64)?;
+            let id = listed_model(m["value"].as_str())?;
             let is_default = !marked && default.is_some() && m["resolvedModel"].as_str() == default;
             marked |= is_default;
             Some(ModelInfo {
                 id: id.into(),
-                display_name: m["displayName"].as_str().unwrap_or(id).into(),
+                display_name: display_name(m, id),
                 description: model_description(m),
                 is_default,
                 efforts: m["supportedEffortLevels"]
@@ -483,16 +484,8 @@ fn parse_claude_models(v: &serde_json::Value) -> Vec<ModelInfo> {
         .collect()
 }
 
-#[cfg(unix)]
 pub async fn codex_models(store: &Store, account_id: Option<&str>) -> Result<Vec<ModelInfo>> {
     codex::models(store, account_id).await
-}
-
-#[cfg(not(unix))]
-pub async fn codex_models(_: &Store, _: Option<&str>) -> Result<Vec<ModelInfo>> {
-    Err(Error::InvalidInput(
-        "Codex model list is available on Linux and macOS.".into(),
-    ))
 }
 
 #[cfg(test)]
@@ -551,7 +544,9 @@ mod tests {
             {"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default (recommended)"},
             {"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5","description":"  Most capable  "},
             {"value":"sonnet","resolvedModel":"claude-sonnet-5-5","displayName":"Sonnet 5.5"},
-            {"value":"","displayName":"bad"}]}}}"#).unwrap();
+            {"value":"","displayName":"bad"},
+            {"value":"--dangerously-skip-permissions","displayName":"bad"},
+            {"value":"has space","displayName":"bad"}]}}}"#).unwrap();
         let models = parse_claude_models(&v);
         let ids: Vec<_> = models
             .iter()

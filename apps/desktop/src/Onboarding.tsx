@@ -5,17 +5,16 @@ import { cn } from "cn";
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { api, errorMessage, type Account, type ConnectionProfile, type ProviderKind, type ProviderStatus, type Workspace } from "@/ipc";
+import { api, baseName, errorMessage, INSTALL_COMMAND, type Account, type ConnectionProfile, type ProviderKind, type ProviderStatus, type Workspace } from "@/ipc";
 import { resolveSessionLaunch, type SessionLaunch } from "@/SessionSetup";
 
 export type OnboardingResult = { workspace: Workspace; selection?: SessionLaunch } | { later: true };
 
-// Mirrors orkivo_core::setup::installer; shown to the user before anything runs.
 const TOOLS: { kind: ProviderKind; label: string; Icon: typeof Asterisk; color: string; source: string; installCmd: string; docs: string }[] = [
   { kind: "claudeCode", label: "Claude Code", Icon: Asterisk, color: "text-[#D97757]", source: "claude.ai",
-    installCmd: "curl -fsSL https://claude.ai/install.sh | bash", docs: "https://code.claude.com/docs/en/setup" },
+    installCmd: INSTALL_COMMAND.claudeCode, docs: "https://code.claude.com/docs/en/setup" },
   { kind: "codex", label: "Codex CLI", Icon: Hexagon, color: "text-foreground", source: "chatgpt.com",
-    installCmd: "curl -fsSL https://chatgpt.com/codex/install.sh | sh", docs: "https://github.com/openai/codex" },
+    installCmd: INSTALL_COMMAND.codex, docs: "https://github.com/openai/codex" },
 ];
 type Tool = (typeof TOOLS)[number];
 /** Setup help for a provider, linked from the sign-in panel. */
@@ -32,7 +31,6 @@ const typingMs = (text: string) => [...text].reduce((ms, c) => ms + LETTER_MS + 
 const reducedMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
 // Same rule as `accounts::check_name`: the name becomes the account's folder name.
 const isAccountName = (name: string) => /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(name);
-const folderName = (folder: string) => folder.split(/[\\/]/).filter(Boolean).pop() ?? folder;
 const URL_RE = /https:\/\/\S+/;
 const reason = (e: unknown) => (e instanceof Error ? e.message : errorMessage(e));
 const labelOf = (k: ProviderKind) => TOOLS.find((t) => t.kind === k)?.label ?? k;
@@ -79,6 +77,16 @@ export function Onboarding({ onDone, onError }: { onDone: (result: OnboardingRes
   const profileOf = (k: ProviderKind) => profiles.find((p) => p.providerKind === k);
   const found = (k: ProviderKind) => statusOf(k)?.detection.status === "found";
   const chosen = TOOLS.filter((t) => profileOf(t.kind) && selected[t.kind]);
+  // Whether the login already on this computer is signed in, as Codex's app-server reports it
+  // (`account/read`, no credential read). Claude Code has no such check without a full start.
+  const [defaultSignedIn, setDefaultSignedIn] = useState<boolean | null>(null);
+  const askCodex = step === 1 && chosen.some((t) => t.kind === "codex") && !installed.codex;
+  useEffect(() => {
+    if (!askCodex) return;
+    let live = true;
+    api.accountStatus(null).then((s) => { if (live) setDefaultSignedIn(s.signedIn); }, () => { if (live) setDefaultSignedIn(null); });
+    return () => { live = false; };
+  }, [askCodex]);
   // Tools with a login of their own already: just installed (signed in or signing in on first run) or with Orkivo accounts.
   const accountsOf = (k: ProviderKind) => accounts.filter((a) => a.providerKind === k);
   // The provider's own login can be kept only while it has no Orkivo accounts (sessions then use the default account).
@@ -194,7 +202,7 @@ export function Onboarding({ onDone, onError }: { onDone: (result: OnboardingRes
     setBusy(true);
     try {
       const existing = (await api.listWorkspaces()).find((w) => w.rootPath === folder);
-      const workspace = existing ?? (await api.createWorkspace(folderName(folder), folder));
+      const workspace = existing ?? (await api.createWorkspace(baseName(folder), folder));
       const profile = profileOf(starter.kind)!;
       setResult({ workspace, selection: resolveSessionLaunch(profiles, accounts, { profileId: profile.id, accountId: null, model: "" }) });
       setStep(3);
@@ -212,7 +220,7 @@ export function Onboarding({ onDone, onError }: { onDone: (result: OnboardingRes
       : { kicker: "Step 1 of 3", title: "Hi! Let's find your AI tools.", sub: "Pick the ones you want Orkivo to open for you, or install another." },
     { kicker: "Step 2 of 3", title: "Which login should we use?", sub: "Pick the account Orkivo opens by default. You can add more later in Settings." },
     { kicker: "Step 3 of 3", title: "Last thing — where's your project?", sub: "Pick the folder you want the AI to work in. It can still see other files on this computer." },
-    { kicker: "All done", title: "All set!", sub: `${starter?.label ?? "Your AI"} is ready in ${folder ? folderName(folder) : "your project"}.` },
+    { kicker: "All done", title: "All set!", sub: `${starter?.label ?? "Your AI"} is ready in ${folder ? baseName(folder) : "your project"}.` },
   ][step];
   const after = typingMs(copy.title) + 150;
   const namesOk = chosen.every((t) => loginOf(t.kind) !== "new" || !!added[t.kind] || isAccountName(names[t.kind] ?? ""));
@@ -254,7 +262,9 @@ export function Onboarding({ onDone, onError }: { onDone: (result: OnboardingRes
             title={installed[t.kind] ? "Keep the login you just set up" : "Keep my existing login"}
             meta={installed[t.kind]
               ? (stage[t.kind] === "signedIn" ? "Signed in during setup" : "You'll sign in when it first opens")
-              : "Already set up on this computer"} />
+              : t.kind === "codex" && defaultSignedIn !== null
+                ? (defaultSignedIn ? "Signed in on this computer" : "Not signed in yet: you'll sign in when it first opens")
+                : "Uses the login on this computer"} />
         )}
         <AddAccountCard tool={t} checked={loginOf(t.kind) === "new"} onSelect={() => setLogin((s) => ({ ...s, [t.kind]: "new" }))}
           another={accountsOf(t.kind).length > 0 || canKeepDefault(t.kind)}
@@ -267,10 +277,10 @@ export function Onboarding({ onDone, onError }: { onDone: (result: OnboardingRes
   } else if (step === 2) {
     items = [
       <Choice key="folder" role="button" checked={!!folder} onClick={chooseFolder} icon={<FolderOpen aria-hidden className="size-5" />}
-        title={folder ? folderName(folder) : "Choose a folder…"} meta={folder ?? "Opens the folder picker"} />,
+        title={folder ? baseName(folder) : "Choose a folder…"} meta={folder ?? "Opens the folder picker"} />,
       folder && starter && (
         <p key="summary" className="text-sm text-muted-foreground">
-          {starter.label} will open in <span className="font-semibold text-foreground">{folderName(folder)}</span>.
+          {starter.label} will open in <span className="font-semibold text-foreground">{baseName(folder)}</span>.
         </p>
       ),
       <button key="later" type="button" onClick={() => onDone({ later: true })}

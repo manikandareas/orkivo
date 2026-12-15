@@ -166,6 +166,8 @@ pub struct Process {
     child: tokio::process::Child,
     close: CancellationToken,
     stderr: Arc<Mutex<VecDeque<String>>>,
+    /// Cancelled once the CLI closed its stderr (it exited): the tail is complete then.
+    stderr_closed: CancellationToken,
     #[cfg(unix)]
     sid: u32,
     #[cfg(unix)]
@@ -245,18 +247,34 @@ pub fn spawn(
     }
 
     let stderr = Arc::new(Mutex::new(VecDeque::new()));
+    let stderr_closed = CancellationToken::new();
     if let Some(err) = child.stderr.take() {
-        let tail = stderr.clone();
+        let (tail, closed) = (stderr.clone(), stderr_closed.clone());
         tokio::spawn(async move {
-            let mut lines = BufReader::new(err).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let _closed = closed.drop_guard();
+            let mut err = BufReader::new(err);
+            let mut buf = Vec::new();
+            // Bounded like stdout: a CLI printing one endless line cannot fill the memory.
+            while let Ok(Some(fits)) =
+                read_line_capped(&mut err, &mut buf, STDERR_LINE_CHARS * 4).await
+            {
+                let line = if fits {
+                    String::from_utf8_lossy(&buf)
+                        .chars()
+                        .take(STDERR_LINE_CHARS)
+                        .collect()
+                } else {
+                    "(a line too long to show)".to_owned()
+                };
                 let mut tail = tail.lock().unwrap();
                 if tail.len() == STDERR_LINES {
                     tail.pop_front();
                 }
-                tail.push_back(line.chars().take(STDERR_LINE_CHARS).collect());
+                tail.push_back(line);
             }
         });
+    } else {
+        stderr_closed.cancel();
     }
     let stdout = child.stdout.take().expect("stdout is piped");
     let stdin = child.stdin.take().expect("stdin is piped");
@@ -265,6 +283,7 @@ pub fn spawn(
         child,
         close,
         stderr,
+        stderr_closed,
         #[cfg(unix)]
         sid: pid,
         #[cfg(unix)]
@@ -285,6 +304,13 @@ impl Process {
     /// The last lines the CLI wrote to stderr, for an error message.
     pub fn stderr_tail(&self) -> Vec<String> {
         self.stderr.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// The stderr tail of a CLI that stopped answering: once it closed stderr (exited), so the
+    /// lines on their way are in it, or after `wait` if it is still open.
+    pub async fn last_words(&self, wait: Duration) -> String {
+        let _ = tokio::time::timeout(wait, self.stderr_closed.cancelled()).await;
+        self.stderr_tail().join("\n").trim().to_owned()
     }
 
     /// Records the engine's descendants right away. Drivers call it whenever the CLI reports a
@@ -558,8 +584,14 @@ pub mod registry {
             .unwrap_or_default()
     }
 
+    /// Whole or not at all: a crash while writing leaves the previous file, never half of one.
     fn write(path: &Path, entries: &[Value]) {
-        let _ = std::fs::write(path, Value::from(entries.to_vec()).to_string());
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, Value::from(entries.to_vec()).to_string()).is_ok()
+            && std::fs::rename(&tmp, path).is_err()
+        {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 
     pub(super) fn add(path: &Path, sid: u32) {
@@ -605,8 +637,22 @@ pub mod registry {
     /// that still have their start time, and its session unless the leader's pid was reused
     /// (alive with another start time).
     pub fn sweep(path: &Path) {
+        kill(&take(path));
+    }
+
+    /// Takes every recorded engine out of the file. At start, before `configure`, these are the
+    /// ones a crash left: an engine started afterwards can never be among them.
+    pub fn take(path: &Path) -> Vec<Value> {
         let _guard = FILE.lock().unwrap();
-        for entry in read(path) {
+        let entries = read(path);
+        write(path, &[]);
+        entries
+    }
+
+    /// Kills what is left of engines `take` returned: their recorded tools that still have their
+    /// start time, and their session unless the leader's pid was reused.
+    pub fn kill(entries: &[Value]) {
+        for entry in entries {
             let tools: HashMap<u32, String> = entry["tools"]
                 .as_object()
                 .into_iter()
@@ -623,7 +669,6 @@ pub mod registry {
                 _ => crate::pty::kill_session(sid),
             }
         }
-        write(path, &[]);
     }
 }
 
@@ -712,6 +757,22 @@ mod tests {
     ];
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ended_clis_last_stderr_lines_are_kept_and_an_endless_line_is_cut() {
+        let spec = sh(
+            "head -c 100000 /dev/zero | tr '\\0' x >&2; echo >&2; echo 'config.toml: bad key' >&2; exit 3",
+            None,
+        );
+        let (p, _out, mut inbound) = spawn(&spec, None).unwrap();
+        assert!(
+            inbound.recv().await.is_none(),
+            "stdout closes when it exits"
+        );
+        let why = p.last_words(Duration::from_secs(5)).await;
+        assert_eq!(why, "(a line too long to show)\nconfig.toml: bad key");
+    }
+
+    #[cfg(unix)]
     fn sh(script: &str, registry: Option<PathBuf>) -> Spec {
         Spec {
             program: "/bin/sh".into(),
@@ -798,5 +859,24 @@ mod tests {
         assert!(gone(tool).await, "sweep left the tool running");
         assert!(alive(me));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
+    }
+
+    /// At start the crash's entries are taken before any engine can record itself, so one that
+    /// starts while they are being killed is never among them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_engine_started_while_a_crash_is_swept_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("engine-sessions.json");
+        std::fs::write(&file, r#"[{"sid": 4000000, "start": "gone", "tools": {}}]"#).unwrap();
+        let left = registry::take(&file);
+        assert_eq!(left.len(), 1);
+        let (process, _out, _rx) = spawn(&sh("sleep 30", Some(file.clone())), None).unwrap();
+        let engine = process.id().unwrap();
+        registry::kill(&left);
+        assert!(alive(engine), "the new engine was killed");
+        let now: Vec<Value> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(now.len(), 1, "the new engine stays recorded");
+        assert!(!file.with_extension("json.tmp").exists());
     }
 }

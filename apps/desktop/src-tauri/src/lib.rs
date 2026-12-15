@@ -171,16 +171,7 @@ async fn account_home(
     provider: ProviderKind,
     account_id: Option<String>,
 ) -> R<Option<String>> {
-    let Some(id) = account_id else {
-        return Ok(None);
-    };
-    let a = store
-        .list_accounts()
-        .await?
-        .into_iter()
-        .find(|a| a.id == id && a.provider_kind == provider.as_str())
-        .ok_or(orkivo_core::Error::NotFound)?;
-    Ok(Some(a.config_dir))
+    Ok(store.account_home(provider, account_id.as_deref()).await?)
 }
 
 /// HTML preview: pages and their linked files are served from a workspace folder over the
@@ -1266,9 +1257,11 @@ async fn provider_login<Rt: tauri::Runtime>(
     if kind == ProviderKind::Codex {
         let open = |url: &str| {
             use tauri_plugin_opener::OpenerExt;
-            if is_sign_in_url(url) {
+            let ok = is_sign_in_url(url);
+            if ok {
                 let _ = app.opener().open_url(url, None::<&str>);
             }
+            ok
         };
         return Ok(orkivo_core::engine::codex::sign_in(
             &store,
@@ -1537,9 +1530,15 @@ fn chat_memory_get<Rt: tauri::Runtime>(
 fn chat_memory_set<Rt: tauri::Runtime>(
     app: tauri::AppHandle<Rt>,
     id: String,
+    read: cli_chat::ProjectMemory,
     content: String,
 ) -> R<cli_chat::ProjectMemory> {
-    Ok(cli_chat::set_memory(&chats_dir(&app)?, &id, &content)?)
+    Ok(cli_chat::set_memory(
+        &chats_dir(&app)?,
+        &id,
+        &read,
+        &content,
+    )?)
 }
 
 /// Model for the chat's next replies; refused while a reply is running.
@@ -1581,20 +1580,22 @@ fn chat_set_effort<Rt: tauri::Runtime>(
 
 /// Whether the AI only plans in the chat's next replies; refused while a reply is running.
 #[tauri::command]
-fn chat_set_plan<Rt: tauri::Runtime>(
+async fn chat_set_plan<Rt: tauri::Runtime>(
     app: tauri::AppHandle<Rt>,
     runs: State<'_, ChatRuns>,
     id: String,
     plan: bool,
 ) -> R<cli_chat::Chat> {
     let _run = runs.idle(&id)?;
-    Ok(cli_chat::set_plan(&chats_dir(&app)?, &id, plan)?)
+    let chat = cli_chat::set_plan(&chats_dir(&app)?, &id, plan)?;
+    orkivo_core::engine::claude::apply_mode(&chat).await;
+    Ok(chat)
 }
 
 /// How much the chat's next replies may do without asking (ADR 0024). Full access needs
 /// `confirm`, sent only after the user confirmed it; refused while a reply is running.
 #[tauri::command]
-fn chat_set_mode<Rt: tauri::Runtime>(
+async fn chat_set_mode<Rt: tauri::Runtime>(
     app: tauri::AppHandle<Rt>,
     runs: State<'_, ChatRuns>,
     id: String,
@@ -1602,12 +1603,9 @@ fn chat_set_mode<Rt: tauri::Runtime>(
     confirm: bool,
 ) -> R<cli_chat::Chat> {
     let _run = runs.idle(&id)?;
-    Ok(cli_chat::set_runtime_mode(
-        &chats_dir(&app)?,
-        &id,
-        mode,
-        confirm,
-    )?)
+    let chat = cli_chat::set_runtime_mode(&chats_dir(&app)?, &id, mode, confirm)?;
+    orkivo_core::engine::claude::apply_mode(&chat).await;
+    Ok(chat)
 }
 
 /// Moves the chat to another account or provider (a new session there, see `set_target`).
@@ -1622,16 +1620,22 @@ async fn chat_set_account<Rt: tauri::Runtime>(
 ) -> R<cli_chat::Chat> {
     let _run = runs.idle(&id)?;
     account_home(&store, provider, account_id.clone()).await?;
-    Ok(cli_chat::set_target(
-        &chats_dir(&app)?,
-        &id,
-        provider,
-        account_id,
-    )?)
+    let dir = chats_dir(&app)?;
+    let chat = cli_chat::get(&dir, &id)?;
+    // The chat leaves its session: what that session left running could no longer be listed
+    // or stopped from here (a Codex thread's terminals live as long as its app-server).
+    if (chat.provider, &chat.account_id) != (provider, &account_id)
+        && let Ok(home) = account_home(&store, chat.provider, chat.account_id).await
+    {
+        let _ = cli_chat::stop_tasks(&dir, &id, home.as_deref(), None).await;
+        let _ = cli_chat::close(&dir, &id, home.as_deref()).await;
+    }
+    Ok(cli_chat::set_target(&dir, &id, provider, account_id)?)
 }
 
 /// New chat for an account; `folder` null gives it a private empty folder.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Tauri command: its arguments are the IPC fields.
 async fn chat_create<Rt: tauri::Runtime>(
     app: tauri::AppHandle<Rt>,
     store: State<'_, Store>,
@@ -1639,16 +1643,20 @@ async fn chat_create<Rt: tauri::Runtime>(
     account_id: Option<String>,
     model: String,
     folder: Option<String>,
+    effort: Option<String>,
+    mcp_off: Option<bool>,
 ) -> R<cli_chat::Chat> {
     account_home(&store, provider, account_id.clone()).await?;
     let dir = chats_dir(&app)?;
-    Ok(cli_chat::create(
+    Ok(cli_chat::create_with(
         &dir,
         &dir.join("files"),
         provider,
         account_id,
         &model,
         folder.as_deref(),
+        effort.as_deref().unwrap_or_default(),
+        mcp_off == Some(true),
     )?)
 }
 
@@ -1866,6 +1874,24 @@ async fn chat_task_stop<Rt: tauri::Runtime>(
     Ok(cli_chat::stop_tasks(&dir, &id, home.as_deref(), task_id.as_deref()).await?)
 }
 
+/// The chat's tab closed (the chat is kept): its Codex thread stops streaming here (docs §8).
+#[tauri::command]
+async fn chat_close<Rt: tauri::Runtime>(
+    app: tauri::AppHandle<Rt>,
+    store: State<'_, Store>,
+    runs: State<'_, ChatRuns>,
+    id: String,
+) -> R<()> {
+    let _run = runs.idle(&id)?;
+    let dir = chats_dir(&app)?;
+    let chat = cli_chat::get(&dir, &id)?;
+    // An account removed meanwhile has no engine left to tell.
+    let Ok(home) = account_home(&store, chat.provider, chat.account_id).await else {
+        return Ok(());
+    };
+    Ok(cli_chat::close(&dir, &id, home.as_deref()).await?)
+}
+
 /// Deletes the chat record and ends what it still runs; files in its folder stay.
 #[tauri::command]
 async fn chat_delete<Rt: tauri::Runtime>(
@@ -1882,6 +1908,7 @@ async fn chat_delete<Rt: tauri::Runtime>(
     {
         // Codex keeps a thread's terminals while the app-server runs (docs §8).
         let _ = cli_chat::stop_tasks(&dir, &id, home.as_deref(), None).await;
+        let _ = cli_chat::close(&dir, &id, home.as_deref()).await;
     }
     orkivo_core::engine::claude::close_idle(Some(&id));
     Ok(cli_chat::delete(&dir, &id)?)
@@ -1966,7 +1993,7 @@ async fn secrets_call<T: Send + 'static>(
 }
 
 /// Models a provider login can use, asked from the CLI itself: Codex app-server `model/list`
-/// (Linux and macOS, ADR 0017) and Claude Code's `initialize` control request, per account.
+/// and Claude Code's `initialize` control request, per account.
 #[tauri::command]
 async fn list_models(
     store: State<'_, Store>,
@@ -2495,6 +2522,7 @@ fn with_commands<Rt: tauri::Runtime>(builder: tauri::Builder<Rt>) -> tauri::Buil
         chat_skills,
         chat_files,
         chat_delete,
+        chat_close,
         session_branch,
         open_file_preview,
         list_archive_entries,
@@ -2626,6 +2654,7 @@ pub fn run() {
             notify::listen(app.handle());
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
+            orkivo_core::set_data_dir(dir.clone());
             let db = dir.join("orkivo.db");
             let (store, sup) = init_state(&db)?;
             #[cfg(unix)]
@@ -2637,8 +2666,10 @@ pub fn run() {
             {
                 use orkivo_core::engine::wire::registry;
                 let path = registry::path(&dir);
-                registry::configure(path.clone());
-                std::thread::spawn(move || registry::sweep(&path));
+                // Taken before engines can record themselves: the sweep never sees a new one.
+                let left = registry::take(&path);
+                registry::configure(path);
+                std::thread::spawn(move || registry::kill(&left));
             }
             // One-time removal of the API key saved by the removed API-key chat (ADR 0020).
             let marker = dir.join("legacy-api-key-removed");

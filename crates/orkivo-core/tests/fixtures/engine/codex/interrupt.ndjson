@@ -1,14 +1,16 @@
 {"type": "transcript_start", "provider": "codex", "protocol": "codex.app-server", "version": "0.177.4", "scenario": "interrupt", "note": "Hand-written from frames seen with codex-cli 0.177.4 on 2026-12-14; ids and paths replaced."}
 {"type": "expect_outbound", "frame": {"id": 1, "method": "thread/start", "params": {"cwd": "/data/chat"}}}
 {"type": "emit_inbound", "frame": {"id": 1, "result": {"thread": {"id": "t1"}, "model": "gpt-6.3-astra", "modelProvider": "openai"}}}
-{"type": "expect_outbound", "frame": {"id": 2, "method": "turn/start", "params": {"approvalPolicy": "untrusted", "approvalsReviewer": "user", "sandboxPolicy": {"type": "readOnly"}, "threadId": "t1", "input": [{"type": "text", "text": "Run sleep 300"}], "cwd": "/data/chat", "summary": "auto", "collaborationMode": {"mode": "default", "settings": {"model": "gpt-6.3-astra"}}}}}
-{"type": "emit_inbound", "frame": {"id": 2, "result": {"turn": {"id": "u1", "status": "inProgress"}}}}
+{"type": "expect_outbound", "frame": {"id": 2, "method": "config/read", "params": {"cwd": "/data/chat"}}}
+{"type": "emit_inbound", "frame": {"id": 2, "result": {"config": {"model": "gpt-6.3-astra"}, "origins": {}}}}
+{"type": "expect_outbound", "frame": {"id": 3, "method": "turn/start", "params": {"approvalPolicy": "untrusted", "approvalsReviewer": "user", "sandboxPolicy": {"type": "readOnly"}, "threadId": "t1", "input": [{"type": "text", "text": "Run sleep 300"}], "cwd": "/data/chat", "summary": "auto", "collaborationMode": {"mode": "default", "settings": {"model": "gpt-6.3-astra"}}}}}
+{"type": "emit_inbound", "frame": {"id": 3, "result": {"turn": {"id": "u1", "status": "inProgress"}}}}
 {"type": "emit_inbound", "frame": {"method": "item/started", "params": {"threadId": "t1", "item": {"type": "commandExecution", "id": "c1", "command": "/bin/zsh -lc 'sleep 300'", "commandActions": [{"command": "sleep 300", "type": "unknown"}], "status": "inProgress"}}}}
 {"type": "emit_inbound", "frame": {"method": "item/agentMessage/delta", "params": {"threadId": "t1", "itemId": "m1", "delta": "Waiting"}}}
-{"type": "expect_outbound", "frame": {"id": 3, "method": "turn/interrupt", "params": {"threadId": "t1", "turnId": "u1"}}}
-{"type": "emit_inbound", "frame": {"id": 3, "result": {}}}
-{"type": "expect_outbound", "frame": {"id": 4, "method": "thread/backgroundTerminals/list", "params": {"threadId": "t1"}}}
-{"type": "emit_inbound", "frame": {"id": 4, "result": {"data": [{"itemId": "c1", "processId": "111", "command": "sleep 300", "cwd": "/data/chat", "osPid": null, "cpuPercent": null, "rssKb": null}, {"itemId": "earlier", "processId": "222", "command": "npm run dev", "cwd": "/data/chat", "osPid": null, "cpuPercent": null, "rssKb": null}], "nextCursor": null}}}
-{"type": "expect_outbound", "frame": {"id": 5, "method": "thread/backgroundTerminals/terminate", "params": {"threadId": "t1", "processId": "111"}}}
-{"type": "emit_inbound", "frame": {"id": 5, "result": {"terminated": true}}}
+{"type": "expect_outbound", "frame": {"id": 4, "method": "turn/interrupt", "params": {"threadId": "t1", "turnId": "u1"}}}
+{"type": "emit_inbound", "frame": {"id": 4, "result": {}}}
+{"type": "expect_outbound", "frame": {"id": 5, "method": "thread/backgroundTerminals/list", "params": {"threadId": "t1"}}}
+{"type": "emit_inbound", "frame": {"id": 5, "result": {"data": [{"itemId": "c1", "processId": "111", "command": "sleep 300", "cwd": "/data/chat", "osPid": null, "cpuPercent": null, "rssKb": null}, {"itemId": "earlier", "processId": "222", "command": "npm run dev", "cwd": "/data/chat", "osPid": null, "cpuPercent": null, "rssKb": null}], "nextCursor": null}}}
+{"type": "expect_outbound", "frame": {"id": 6, "method": "thread/backgroundTerminals/terminate", "params": {"threadId": "t1", "processId": "111"}}}
+{"type": "emit_inbound", "frame": {"id": 6, "result": {"terminated": true}}}
 {"type": "emit_inbound", "frame": {"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u1", "status": "interrupted", "error": null, "items": []}}}}

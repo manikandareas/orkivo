@@ -5,7 +5,10 @@
 //!
 //! Ported from T3 Code (MIT, © 2026 T3 Tools Inc.; see THIRD_PARTY_LICENSES.md):
 //! `apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts` and `ClaudeHome.ts`.
-use super::{McpServer, RuntimeMode, TaskInfo, version, wire};
+use super::{
+    MAX_REPLY, McpServer, RuntimeMode, TaskInfo, append_reply, approval_detail, chat_questions,
+    cut, version, wire,
+};
 use crate::cli_chat::{CHART_HINT, Chat, ChatEvent, Message, PENDING, Reply, SteerRx, Step, Wait};
 use crate::inventory::cli_command;
 use crate::provider::ProviderKind;
@@ -21,9 +24,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-const MAX_REPLY: usize = 2 * 1024 * 1024;
 const MAX_STEPS: usize = 200;
-const DETAIL_CHARS: usize = 4000;
 const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How long a control request (initialize, mode change) may take.
 const CALL: Duration = Duration::from_secs(60);
@@ -31,15 +32,11 @@ const CALL: Duration = Duration::from_secs(60);
 const UI_CALL: Duration = Duration::from_secs(15);
 /// How long an interrupted turn gets to report its end before the process is ended.
 const STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long an ended CLI's last stderr lines may take to arrive, for its error message.
+const STDERR_WAIT: Duration = Duration::from_secs(1);
 /// How long a Claude process waits for the chat's next message, and how many may wait at once.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_IDLE: usize = 3;
-/// Set by a Claude Code that started Orkivo; it must not leak into the chat's process.
-const LEAKED_ENV: [&str; 3] = [
-    "CLAUDECODE",
-    "CLAUDE_CODE_SESSION_ID",
-    "CLAUDE_CODE_ENTRYPOINT",
-];
 const DECLINED: &str = "The user declined this action in Orkivo.";
 
 /// Claude's permission mode for the chat (docs §5): Plan wins over the runtime mode.
@@ -74,11 +71,20 @@ pub(crate) fn args(chat: &Chat, extra_dir: Option<&str>) -> Vec<String> {
         "--include-partial-messages",
         // Echoes each user message with its uuid, which revert and `rewind_files` need.
         "--replay-user-messages",
-        "--append-system-prompt",
-        CHART_HINT,
     ]
     .map(str::to_owned)
     .into();
+    // A new conversation for a chat with earlier messages learns them here, not in the message.
+    let recap = chat
+        .session
+        .is_none()
+        .then(|| crate::cli_chat::recap_for_new_session(chat))
+        .flatten();
+    a.push("--append-system-prompt".into());
+    a.push(match recap {
+        Some(r) => format!("{CHART_HINT}\n\n{r}"),
+        None => CHART_HINT.into(),
+    });
     a.push(format!("--permission-mode={}", mode_name(chat)));
     // Only a full-access chat may ever switch to bypassPermissions.
     if chat.runtime_mode == RuntimeMode::FullAccess {
@@ -238,6 +244,24 @@ fn tool_step(name: &str, input: &Value) -> Step {
     }
 }
 
+/// An id Claude printed that a later start passes back as an argument (`--resume`,
+/// `--resume-session-at`): only a plain token, so it can never read as another flag.
+fn cli_id(v: &Value, pointer: &str) -> Option<String> {
+    let id = v.pointer(pointer)?.as_str()?;
+    let plain = !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    plain.then(|| id.to_owned())
+}
+
+/// A `result` that ended in an error: flagged, or any subtype but `success`.
+fn result_failed(v: &Value) -> bool {
+    v["is_error"] == true || v["subtype"].as_str().is_some_and(|s| s != "success")
+}
+
 fn parse(v: &Value) -> Vec<Parsed> {
     let str_at = |p: &str| v.pointer(p).and_then(Value::as_str);
     match str_at("/type") {
@@ -252,8 +276,8 @@ fn parse(v: &Value) -> Vec<Parsed> {
                 .take(20)
                 .map(|n| n.chars().take(100).collect())
                 .collect();
-            str_at("/session_id")
-                .map(|s| Parsed::Session(s.into()))
+            cli_id(v, "/session_id")
+                .map(Parsed::Session)
                 .into_iter()
                 .chain([Parsed::Ready(off)])
                 .collect()
@@ -312,13 +336,11 @@ fn parse(v: &Value) -> Vec<Parsed> {
             }
         }
         Some("result") => {
-            let mut out: Vec<Parsed> = str_at("/session_id")
-                .map(|s| Parsed::Session(s.into()))
+            let mut out: Vec<Parsed> = cli_id(v, "/session_id")
+                .map(Parsed::Session)
                 .into_iter()
                 .collect();
-            let failed = v.get("is_error").and_then(Value::as_bool) == Some(true)
-                || str_at("/subtype").is_some_and(|s| s != "success");
-            if failed {
+            if result_failed(v) {
                 let why = str_at("/result").map(str::to_owned).unwrap_or_else(|| {
                     v.get("errors")
                         .and_then(Value::as_array)
@@ -328,8 +350,16 @@ fn parse(v: &Value) -> Vec<Parsed> {
                                 .collect::<Vec<_>>()
                                 .join("; ")
                         })
-                        .unwrap_or_else(|| "The reply failed.".into())
+                        .unwrap_or_default()
                 });
+                // An empty reason would show as no error at all.
+                let why = match why.trim() {
+                    "" => format!(
+                        "Claude Code reported an error ({}).",
+                        str_at("/subtype").unwrap_or("no reason given")
+                    ),
+                    why => why.to_owned(),
+                };
                 out.push(Parsed::Failed(why));
             } else if let Some(text) = str_at("/result") {
                 out.push(Parsed::Final(text.into()));
@@ -443,7 +473,7 @@ impl Session {
     async fn start(
         program: PathBuf,
         home: Option<&str>,
-        chat: &Chat,
+        chat: &mut Chat,
         extra_dir: Option<&str>,
         key: u64,
     ) -> Result<Session> {
@@ -461,10 +491,10 @@ impl Session {
             cwd: PathBuf::from(&chat.folder),
             env,
             // Unset for the default login (docs §4.2); set again above for an account's folder.
-            env_remove: [ProviderKind::ClaudeCode.home_env()]
-                .into_iter()
-                .chain(LEAKED_ENV)
-                .map(str::to_owned)
+            env_remove: ProviderKind::ClaudeCode
+                .cleared_env()
+                .iter()
+                .map(|v| (*v).to_owned())
                 .collect(),
             #[cfg(unix)]
             registry: wire::registry::configured(),
@@ -474,8 +504,17 @@ impl Session {
         let (process, out, inbound) = wire::spawn(&spec, None)?;
         let mut s = Session::connect(out, inbound, Some(process), mode_name(chat), key);
         if let Err(e) = s.initialize().await {
-            let why = s.exit_reason();
+            let mut why = s.exit_reason().await;
             s.close().await;
+            // Exiting before it answers means Claude could not load what it was told to resume
+            // ("No conversation found", or no message to resume at). Keeping that session would
+            // fail every later message the same way, so the next one starts over with a recap.
+            if matches!(e, Error::NotRunning) && chat.session.take().is_some() {
+                chat.resume_at = None;
+                why.push_str(
+                    "\nThe next message starts a new conversation with a recap of this chat.",
+                );
+            }
             return Err(match e {
                 Error::NotRunning => Error::Io(why),
                 e => e,
@@ -556,13 +595,12 @@ impl Session {
         }
     }
 
-    fn exit_reason(&self) -> String {
-        let tail = self
-            .process
-            .as_ref()
-            .map(|p| p.stderr_tail().join("\n"))
-            .unwrap_or_default();
-        let tail: String = tail.trim().chars().rev().take(2000).collect();
+    async fn exit_reason(&self) -> String {
+        let tail = match &self.process {
+            Some(p) => p.last_words(STDERR_WAIT).await,
+            None => String::new(),
+        };
+        let tail: String = tail.chars().rev().take(2000).collect();
         let tail: String = tail.chars().rev().collect();
         if tail.is_empty() {
             "Claude Code exited without a reply.".into()
@@ -614,9 +652,12 @@ impl Session {
         emit: &mut impl FnMut(ChatEvent),
     ) -> Result<()> {
         self.out.send(user_line(text)).await?;
-        let mut st = TurnState::default();
+        let mut st = TurnState {
+            ours: true,
+            ..Default::default()
+        };
         if user && !chat.messages.is_empty() {
-            st.users.push_back(chat.messages.len() - 1);
+            st.unechoed.push((chat.messages.len() - 1, text.to_owned()));
         }
         let plan_left = Arc::new(AtomicBool::new(false));
         let after_plan = runtime_name(chat.runtime_mode);
@@ -627,19 +668,53 @@ impl Session {
                 v = self.inbound.recv() => {
                     let Some(v) = v else {
                         self.healthy = false;
-                        break Err(Error::Io(self.exit_reason()));
+                        break Err(Error::Io(self.exit_reason().await));
                     };
                     if deliver(&self.waiters, &v) || self.note_tasks(&v).await {
                         continue;
                     }
+                    // Each reply Claude writes starts with `init`, then the echo of the message it
+                        // answers (Claude Code 2.1.332, verified natively). A reply Claude starts by
+                        // itself when a background task ends has no echo: until the echo, the output
+                        // is that reply's, not this turn's.
+                    if v["type"] == "system" && v["subtype"] == "init" {
+                        st.ours = false;
+                    }
+                    let theirs = !st.ours && matches!(v["type"].as_str(), Some("assistant" | "stream_event" | "user" | "control_request" | "result"))
+                        && v["isReplay"] != true;
+                    if theirs {
+                        match v["type"].as_str() {
+                            // Nobody can answer it: denied, as while the chat waits.
+                            Some("control_request") => {
+                                let _ = self.out.send(answer_unasked(&v, false)).await;
+                            }
+                            Some("result") => {
+                                self.left_by_itself(&v, chat, &mut st);
+                                // Its `init` began the wait; this turn's reply begins it again.
+                                reply.wait = None;
+                                st.answered = false;
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
                     match v["type"].as_str() {
                         Some("control_request") => self.ask(&v, &mut st, &plan_left, after_plan, reply, emit),
-                        // The echo of a message Orkivo sent: its uuid is where a revert goes.
-                        Some("user") if v["isReplay"] == true && v["message"]["content"].is_string() => {
-                            if let Some(i) = st.users.pop_front()
-                                && let Some(m) = chat.messages.get_mut(i)
-                            {
-                                m.turn_id = v["uuid"].as_str().map(str::to_owned);
+                        // The echo of a message Orkivo sent: its uuid is where a revert goes. Told
+                        // apart by its text, not its place: a steered message can be echoed before
+                        // the reply it waits for ends, and Claude echoes other input too (command
+                        // output).
+                        Some("user") if v["isReplay"] == true => {
+                            st.ours = true;
+                            if let (Some(sent), Some(uuid)) = (v["message"]["content"].as_str(), cli_id(&v, "/uuid")) {
+                                if let Some(at) = st.unechoed.iter().position(|(_, t)| t == sent) {
+                                    let (i, _) = st.unechoed.remove(at);
+                                    if let Some(m) = chat.messages.get_mut(i) {
+                                        m.turn_id = Some(uuid);
+                                    }
+                                } else if st.queued.iter().any(|q| q == sent) {
+                                    st.echoed.push((sent.to_owned(), uuid));
+                                }
                             }
                         }
                         Some("result") => {
@@ -661,17 +736,23 @@ impl Session {
                                 role: "assistant".into(),
                                 ..done
                             });
+                            let echoed = st.echoed.iter().position(|(t, _)| *t == next).map(|at| st.echoed.remove(at).1);
                             chat.messages.push(Message {
                                 role: "user".into(),
                                 text: next.clone(),
+                                turn_id: echoed.clone(),
                                 ..Default::default()
                             });
-                            st.users.push_back(chat.messages.len() - 1);
+                            if echoed.is_none() {
+                                st.unechoed.push((chat.messages.len() - 1, next.clone()));
+                            }
+                            // The next part waits for its own first output.
+                            st.answered = false;
                             emit(ChatEvent::Steer { text: next });
                         }
                         _ => {
                             if v["type"] == "assistant" && v["parent_tool_use_id"].is_null() {
-                                st.last_assistant = v["uuid"].as_str().map(str::to_owned);
+                                st.last_assistant = cli_id(&v, "/uuid");
                             }
                             self.show(&v, started, &mut st, reply, limits, chat, emit).await
                         }
@@ -685,11 +766,11 @@ impl Session {
                     let _ = done.send(sent);
                 }
                 () = cancel.cancelled() => {
-                    self.stop(&mut st).await;
+                    self.stop(&mut st, chat).await;
                     break Err(Error::Io("Stopped.".into()));
                 }
                 () = &mut limit => {
-                    self.stop(&mut st).await;
+                    self.stop(&mut st, chat).await;
                     break Err(Error::Io("The reply took longer than 30 minutes and was stopped.".into()));
                 }
             }
@@ -702,6 +783,31 @@ impl Session {
         }
         finish_part(&mut st, reply, emit);
         outcome
+    }
+
+    /// Keeps a reply Claude wrote by itself during this turn, where it happened: before the
+    /// first message Claude has not started on yet.
+    fn left_by_itself(&self, v: &Value, chat: &mut Chat, st: &mut TurnState) {
+        let Some(text) = v["result"].as_str().filter(|t| !t.trim().is_empty()) else {
+            return;
+        };
+        let message = Message {
+            role: "assistant".into(),
+            text: cut(text, MAX_REPLY).into(),
+            ..Default::default()
+        };
+        let at = st
+            .unechoed
+            .iter()
+            .map(|(i, _)| *i)
+            .min()
+            .unwrap_or(chat.messages.len());
+        chat.messages.insert(at, message);
+        for (i, _) in &mut st.unechoed {
+            if *i >= at {
+                *i += 1;
+            }
+        }
     }
 
     /// Shows one output line in the reply.
@@ -717,14 +823,17 @@ impl Session {
         emit: &mut impl FnMut(ChatEvent),
     ) {
         for p in parse(v) {
+            // The first output ends the wait, also when no `init` came first (a compaction),
+            // so "Starting Claude Code" never stays up while Claude works.
             if matches!(
                 p,
                 Parsed::Text(_) | Parsed::Step(_) | Parsed::Final(_) | Parsed::Failed(_)
             ) && !st.answered
-                && let Some(w) = &mut reply.wait
             {
                 st.answered = true;
-                w.model_ms = (started.elapsed().as_millis() as u64).saturating_sub(w.start_ms);
+                if let Some(w) = &mut reply.wait {
+                    w.model_ms = (started.elapsed().as_millis() as u64).saturating_sub(w.start_ms);
+                }
                 emit(ChatEvent::Waiting { text: None });
             }
             match p {
@@ -750,9 +859,11 @@ impl Session {
                         w.reason = Some(reason);
                     }
                 }
-                Parsed::Text(t) if reply.text.len() < MAX_REPLY => {
-                    reply.text.push_str(&t);
-                    emit(ChatEvent::Text { text: t });
+                Parsed::Text(t) => {
+                    let added = append_reply(&mut reply.text, &t);
+                    if !added.is_empty() {
+                        emit(ChatEvent::Text { text: added.into() });
+                    }
                 }
                 Parsed::Break if !reply.text.is_empty() && !reply.text.ends_with("\n\n") => {
                     let gap = if reply.text.ends_with('\n') {
@@ -804,9 +915,26 @@ impl Session {
                     Some(plan) if tool == "ExitPlanMode" => plan.to_owned(),
                     _ => serde_json::to_string_pretty(&input).unwrap_or_default(),
                 };
-                let questions = (tool == "AskUserQuestion")
-                    .then(|| input.get("questions").cloned())
-                    .flatten();
+                let questions = match tool.as_str() {
+                    "AskUserQuestion" => match chat_questions(&input["questions"]) {
+                        Some(q) => Some(q),
+                        None => {
+                            let label =
+                                "Claude asked more than a chat can show; Orkivo declined it.";
+                            if reply.steps.len() < MAX_STEPS {
+                                let s = step("tool", label);
+                                reply.steps.push(s.clone());
+                                emit(ChatEvent::Step { step: s });
+                            }
+                            let answer = permission_result(&tool, &input, None, after_plan);
+                            tokio::spawn(
+                                async move { out.send(success(&request_id, answer)).await },
+                            );
+                            return;
+                        }
+                    },
+                    _ => None,
+                };
                 let key = uuid::Uuid::new_v4().to_string();
                 let (tx, rx) = oneshot::channel();
                 PENDING.lock().unwrap().insert(key.clone(), tx);
@@ -815,7 +943,7 @@ impl Session {
                     id: key,
                     step: tool_step(&tool, &input),
                     tool: tool.clone(),
-                    detail: detail.chars().take(DETAIL_CHARS).collect(),
+                    detail: approval_detail(&detail, ""),
                     questions,
                 });
                 let plan_left = plan_left.clone();
@@ -852,7 +980,7 @@ impl Session {
 
     /// Stop (docs §8): deny open requests, interrupt the turn, and wait briefly for its end.
     /// A turn that does not end leaves the process unusable, so it is closed after the reply.
-    async fn stop(&mut self, st: &mut TurnState) {
+    async fn stop(&mut self, st: &mut TurnState, chat: &mut Chat) {
         // Stop order (§8): the open requests are answered before the interrupt.
         settle(st).await;
         self.next += 1;
@@ -869,6 +997,14 @@ impl Session {
                         continue;
                     }
                     this.note_tasks(&v).await;
+                    // A stopped reply still made its session (a fork at a message makes a new
+                    // one): the next message resumes it, not the one before.
+                    for p in parse(&v) {
+                        if let Parsed::Session(s) = p {
+                            chat.session = Some(s);
+                            chat.resume_at = None;
+                        }
+                    }
                     match v["type"].as_str() {
                         Some("result") => return true,
                         Some("control_request") => {
@@ -901,7 +1037,7 @@ fn finish_part(st: &mut TurnState, reply: &mut Message, emit: &mut impl FnMut(Ch
     if let Some(t) = st.final_text.take()
         && reply.text.trim().is_empty()
     {
-        reply.text = t.chars().take(MAX_REPLY).collect();
+        reply.text = cut(&t, MAX_REPLY).into();
         emit(ChatEvent::Text {
             text: reply.text.clone(),
         });
@@ -913,8 +1049,12 @@ fn finish_part(st: &mut TurnState, reply: &mut Message, emit: &mut impl FnMut(Ch
 
 #[derive(Default)]
 struct TurnState {
-    /// Indexes of the chat's user messages still waiting for their uuid, oldest first.
-    users: VecDeque<usize>,
+    /// The chat's user messages still waiting for their uuid: index, and the text Claude got.
+    unechoed: Vec<(usize, String)>,
+    /// Echoes of steered messages that came before the message joined the chat: text, uuid.
+    echoed: Vec<(String, String)>,
+    /// The output now read answers a message Orkivo sent (see the turn loop).
+    ours: bool,
     /// Messages sent while the reply ran, in Claude's queue.
     queued: VecDeque<String>,
     /// The reply's last assistant message: where a revert to this reply resumes.
@@ -953,13 +1093,23 @@ struct Idle {
     handback: CancellationToken,
     reader: tokio::task::JoinHandle<Reader>,
     chat_session: Option<String>,
-    /// Order of parking: finds the oldest, and tells an expiry timer whether it is still its process.
+    /// Order of parking: tells an expiry timer whether it is still its process.
     turn: u64,
+    activity: Activity,
 }
 
+/// What a waiting process did last, kept by `wait_idle`: whether it is writing a reply it
+/// started by itself, and when it last said anything.
+type Activity = Arc<Mutex<(bool, Instant)>>;
+
 impl Idle {
-    fn has_tasks(&self) -> bool {
-        !self.session.tasks.lock().unwrap().is_empty()
+    /// Never ended for being idle: it has live tasks (docs §8), or is in the middle of a reply.
+    fn in_use(&self) -> bool {
+        !self.session.tasks.lock().unwrap().is_empty() || self.activity.lock().unwrap().0
+    }
+
+    fn last_seen(&self) -> Instant {
+        self.activity.lock().unwrap().1
     }
 }
 
@@ -988,10 +1138,14 @@ async fn wait_idle(
     waiters: Waiters,
     chat_id: String,
     handback: CancellationToken,
+    activity: Activity,
 ) -> Reader {
     let mut busy = false;
     let mut healthy = true;
     loop {
+        // Claude starts its reply just after the task that prompted it ended (and left the task
+        // list): seen as activity, so the process is not idle in between.
+        *activity.lock().unwrap() = (busy, Instant::now());
         tokio::select! {
             biased;
             v = inbound.recv() => {
@@ -1011,13 +1165,13 @@ async fn wait_idle(
                     }
                     Some("result") => {
                         busy = false;
-                        if v["is_error"] == true {
+                        if result_failed(&v) {
                             healthy = false;
                         } else if let Some(text) = v["result"].as_str().filter(|t| !t.trim().is_empty()) {
                             let mut left = LEFT.lock().unwrap();
                             let replies = left.entry(chat_id.clone()).or_default();
                             if replies.len() < 20 {
-                                replies.push(text.chars().take(MAX_REPLY).collect());
+                                replies.push(cut(text, MAX_REPLY).into());
                             }
                         }
                     }
@@ -1130,6 +1284,7 @@ fn park(chat: &Chat, mut session: Session) {
     let handback = CancellationToken::new();
     let (_, closed) = mpsc::channel(1);
     let inbound = std::mem::replace(&mut session.inbound, closed);
+    let activity: Activity = Arc::new(Mutex::new((false, Instant::now())));
     let reader = tokio::spawn(wait_idle(
         inbound,
         session.out.clone(),
@@ -1137,6 +1292,7 @@ fn park(chat: &Chat, mut session: Session) {
         session.waiters.clone(),
         chat.id.clone(),
         handback.clone(),
+        activity.clone(),
     ));
     let evicted = {
         let mut all = IDLE.lock().unwrap();
@@ -1148,23 +1304,36 @@ fn park(chat: &Chat, mut session: Session) {
                 reader,
                 chat_session: chat.session.clone(),
                 turn,
+                activity,
             },
         );
-        let spare = all.iter().filter(|(_, i)| !i.has_tasks());
-        over_limit(spare.map(|(k, i)| (k, i.turn))).and_then(|k| all.remove(&k))
+        let spare = all.iter().filter(|(_, i)| !i.in_use());
+        over_limit(spare.map(|(k, i)| (k, i.last_seen()))).and_then(|k| all.remove(&k))
     };
     if let Some(i) = evicted {
         tokio::spawn(close_parked(i));
     }
     let id = chat.id.clone();
     tokio::spawn(async move {
+        let mut wait = IDLE_TIMEOUT;
         loop {
-            tokio::time::sleep(IDLE_TIMEOUT).await;
+            tokio::time::sleep(wait).await;
             let expired = {
                 let mut all = IDLE.lock().unwrap();
                 match all.get(&id) {
-                    Some(i) if i.turn == turn && i.has_tasks() => continue,
-                    Some(i) if i.turn == turn => all.remove(&id),
+                    Some(i) if i.turn == turn => {
+                        // Idle counts from the last thing it said, not from when it was parked.
+                        let quiet = i.last_seen().elapsed();
+                        if i.in_use() || quiet < IDLE_TIMEOUT {
+                            wait = if i.in_use() {
+                                IDLE_TIMEOUT
+                            } else {
+                                IDLE_TIMEOUT - quiet
+                            };
+                            continue;
+                        }
+                        all.remove(&id)
+                    }
                     _ => None,
                 }
             };
@@ -1176,18 +1345,48 @@ fn park(chat: &Chat, mut session: Session) {
     });
 }
 
-/// The oldest of the waiting processes without live tasks (chat id, park order) when there are
-/// more than `MAX_IDLE`. Processes with live tasks are kept anyway (docs §8), so only these count.
-fn over_limit<'a>(spare: impl Iterator<Item = (&'a String, u64)>) -> Option<String> {
+/// The longest quiet of the waiting processes not in use (chat id, when last seen) when there
+/// are more than `MAX_IDLE`. Processes in use are kept anyway (docs §8), so only these count.
+fn over_limit<'a, T: Ord>(spare: impl Iterator<Item = (&'a String, T)>) -> Option<String> {
     let spare: Vec<_> = spare.collect();
     (spare.len() > MAX_IDLE)
         .then(|| {
             spare
                 .iter()
-                .min_by_key(|(_, turn)| *turn)
+                .min_by_key(|(_, seen)| seen)
                 .map(|(k, _)| (*k).clone())
         })
         .flatten()
+}
+
+/// Gives the chat's waiting process its permission mode (and Plan) now, not at the next
+/// message: a process with live tasks can start a reply by itself (docs §6.6), which must not
+/// run under a mode the user has left. One that does not take it is ended.
+pub async fn apply_mode(chat: &Chat) {
+    let mode = mode_name(chat);
+    let parked = IDLE.lock().unwrap().get(&chat.id).map(|i| i.session.mode);
+    // Into full access needs a start flag: the next message starts another process anyway.
+    if parked.is_none_or(|m| m == mode) || chat.runtime_mode == RuntimeMode::FullAccess {
+        return;
+    }
+    let set = control(
+        &chat.id,
+        json!({"subtype": "set_permission_mode", "mode": mode}),
+    )
+    .await;
+    let mut all = IDLE.lock().unwrap();
+    match set {
+        Ok(_) => {
+            if let Some(i) = all.get_mut(&chat.id) {
+                i.session.mode = mode;
+            }
+        }
+        Err(_) => {
+            if let Some(i) = all.remove(&chat.id) {
+                tokio::spawn(close_parked(i));
+            }
+        }
+    }
 }
 
 /// Ends waiting Claude processes and their tasks: one chat's, or all (`None`).
@@ -1241,15 +1440,18 @@ async fn control(chat_id: &str, request: Value) -> Result<Value> {
     let sent = out
         .send(json!({"type": "control_request", "request_id": id, "request": request}))
         .await;
+    // A process that ended drops the waiter (not running); one that is busy does not answer
+    // in time, which is not the same and is said so.
     let answer = match sent {
-        Ok(()) => tokio::time::timeout(UI_CALL, rx)
-            .await
-            .ok()
-            .and_then(|r| r.ok()),
-        Err(_) => None,
+        Ok(()) => tokio::time::timeout(UI_CALL, rx).await.map(|r| r.ok()),
+        Err(_) => Ok(None),
     };
     waiters.lock().unwrap().remove(&id);
-    let answer = answer.ok_or(Error::NotRunning)?;
+    let answer = match answer {
+        Ok(Some(answer)) => answer,
+        Ok(None) => return Err(Error::NotRunning),
+        Err(_) => return Err(Error::Io("Claude Code did not answer in time.".into())),
+    };
     match answer["subtype"].as_str() {
         Some("success") => Ok(answer["response"].clone()),
         _ => Err(Error::Io(
@@ -1370,12 +1572,22 @@ pub(crate) async fn turn(
         chat.messages.insert(at + n, message);
     }
     let stopped = || Error::Io("Stopped.".into());
+    let resumes = chat.session.is_some();
     let mut session = match session {
         Some(s) => s,
         // Dropping a start that was stopped ends its process.
-        None => tokio::select! {
-            s = Session::start(program, home, chat, extra_dir, key) => s?,
+        None => match tokio::select! {
+            s = Session::start(program.clone(), home, chat, extra_dir, key) => s,
             () = cancel.cancelled() => return Err(stopped()),
+        } {
+            Ok(s) => s,
+            // Claude could not load the session (the start dropped it): this message starts a
+            // new conversation now, with a recap of the chat.
+            Err(_) if resumes && chat.session.is_none() => tokio::select! {
+                s = Session::start(program, home, chat, extra_dir, key) => s?,
+                () = cancel.cancelled() => return Err(stopped()),
+            },
+            Err(e) => return Err(e),
         },
     };
     LIVE.lock().unwrap().insert(
@@ -1456,6 +1668,78 @@ mod tests {
         let mut s = Session::connect(out, inbound, None, "default", 0);
         s.initialize().await.unwrap();
         (s, server)
+    }
+
+    /// As Claude Code 2.1.332 does when a background task ends just as a message goes out: the
+    /// reply it starts by itself comes first, with no echo, then the message's own reply.
+    #[tokio::test]
+    async fn a_reply_claude_starts_by_itself_as_a_message_goes_out_stays_out_of_its_reply() {
+        let (mut s, server) = session(concat!(
+            r#"{"type":"expect_outbound","frame":{"type":"control_request","request_id":"o-1","request":{"subtype":"initialize","hooks":{}}}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"o-1","response":{"claude_code_version":"2.1.332"}}}}"#,
+            "\n",
+            r#"{"type":"expect_outbound","frame":{"type":"user","message":{"role":"user","content":"hi"},"parent_tool_use_id":null}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"type":"system","subtype":"init","session_id":"s1"}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"The build finished."}}}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"type":"control_request","request_id":"r9","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf dist"}}}}"#,
+            "\n",
+            r#"{"type":"expect_outbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"r9","response":{"behavior":"deny","message":"<any>","interrupt":false}}}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"type":"result","subtype":"success","result":"The build finished.","session_id":"s1"}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"type":"system","subtype":"init","session_id":"s1"}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"type":"user","isReplay":true,"uuid":"u1","message":{"role":"user","content":"hi"}}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello."}}}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"type":"result","subtype":"success","result":"Hello.","session_id":"s1"}}"#,
+            "\n",
+        ))
+        .await;
+        let mut c = chat();
+        c.messages.push(Message {
+            role: "user".into(),
+            text: "hi".into(),
+            ..Default::default()
+        });
+        let (_steer_tx, mut steer) = mpsc::channel(1);
+        let mut reply = Message::default();
+        let mut asked = false;
+        s.turn(
+            &mut c,
+            "hi",
+            true,
+            Instant::now(),
+            &CancellationToken::new(),
+            &mut steer,
+            &mut reply,
+            &mut vec![],
+            &mut |ev| {
+                asked |= matches!(ev, ChatEvent::Permission { .. });
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.text, "Hello.");
+        assert!(!asked, "a request of the other reply was shown");
+        let shown: Vec<_> = c
+            .messages
+            .iter()
+            .map(|m| (m.role.as_str(), m.text.as_str(), m.turn_id.as_deref()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("assistant", "The build finished.", None),
+                ("user", "hi", Some("u1"))
+            ]
+        );
+        server.finish().await;
     }
 
     /// One turn after setting the chat's mode; `on` sees each event (and may answer or cancel).
@@ -1707,6 +1991,7 @@ mod tests {
             waiters.clone(),
             uuid::Uuid::new_v4().to_string(),
             CancellationToken::new(),
+            Arc::new(Mutex::new((false, Instant::now()))),
         )
         .await;
         assert!(!healthy);
@@ -1833,6 +2118,7 @@ mod tests {
             s.waiters.clone(),
             c.id.clone(),
             handback.clone(),
+            Arc::new(Mutex::new((false, Instant::now()))),
         ));
         server.finish().await;
         let kept = async {
@@ -2068,6 +2354,41 @@ mod tests {
         );
         assert!(a.windows(2).any(|w| w == ["--add-dir", "/data/att"]));
         assert!(a.ends_with(&["--resume".into(), "s1".into()]));
+        // A new conversation for a chat with earlier messages learns them in the system prompt;
+        // the message (a `/skill` at its start) is left as it is.
+        let mut new = c.clone();
+        new.session = None;
+        new.messages = vec![
+            Message {
+                role: "user".into(),
+                text: "Budget is 5k".into(),
+                ..Default::default()
+            },
+            Message {
+                role: "assistant".into(),
+                text: "Noted.".into(),
+                ..Default::default()
+            },
+            Message {
+                role: "user".into(),
+                text: "/tidy the folder".into(),
+                ..Default::default()
+            },
+        ];
+        let system = args(&new, None);
+        let system = &system[system
+            .iter()
+            .position(|x| x == "--append-system-prompt")
+            .unwrap()
+            + 1];
+        assert!(
+            system.starts_with(CHART_HINT)
+                && system.contains("User: Budget is 5k\n\nAssistant: Noted.")
+        );
+        assert!(
+            !system.contains("/tidy"),
+            "the message being answered is not part of its recap"
+        );
         assert!(a.iter().any(|x| x == "--replay-user-messages"));
         // After a revert or in a fork, the next process resumes up to a message and forks.
         let mut at = c.clone();
@@ -2185,6 +2506,312 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ids_passed_back_as_arguments_are_plain_tokens() {
+        let session =
+            |id: &str| parse(&json!({"type": "result", "subtype": "success", "session_id": id}));
+        assert_eq!(
+            session("0b1c-2d_3e")[0],
+            Parsed::Session("0b1c-2d_3e".into())
+        );
+        for bad in [
+            "--dangerously-skip-permissions",
+            "",
+            "a b",
+            "a\nb",
+            &"a".repeat(129),
+        ] {
+            assert!(
+                !session(bad).contains(&Parsed::Session(bad.into())),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(cli_id(&json!({"uuid": "-p"}), "/uuid"), None);
+    }
+
+    /// As Claude Code 2.1.332 does when told to resume a conversation it no longer has.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_session_claude_cannot_load_is_dropped_for_a_recap() {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(bin.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let exe = bin.path().join("claude");
+        crate::provider::write_script(
+            &exe,
+            r#"#!/bin/sh
+case " $* " in *" --resume "*)
+  echo "No conversation found with session ID: gone" >&2
+  echo '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0}'
+  exit 1 ;;
+esac
+while read -r line; do
+  echo '{"type":"control_response","response":{"subtype":"success","request_id":"o-1","response":{}}}'
+done
+"#,
+        );
+        let folder = tempfile::tempdir().unwrap();
+        let mut c = chat();
+        c.folder = folder.path().to_string_lossy().into_owned();
+        c.session = Some("gone".into());
+        c.resume_at = Some("a1".into());
+        let e = Session::start(exe.clone(), None, &mut c, None, 0)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("No conversation found"), "{e}");
+        assert!(e.contains("new conversation with a recap"), "{e}");
+        assert_eq!((&c.session, &c.resume_at), (&None, &None));
+        // The next start no longer resumes, so it works.
+        let s = Session::start(exe, None, &mut c, None, 0).await.unwrap();
+        s.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_waiting_process_is_in_use_from_the_end_of_its_task_until_its_own_reply_ends() {
+        let (tx, inbound) = mpsc::channel(8);
+        let (out, _sent) = wire::connect(
+            tokio::io::empty(),
+            tokio::io::sink(),
+            CancellationToken::new(),
+            None,
+        );
+        let activity: Activity = Arc::new(Mutex::new((false, Instant::now())));
+        let reader = tokio::spawn(wait_idle(
+            inbound,
+            out,
+            Arc::default(),
+            Arc::default(),
+            uuid::Uuid::new_v4().to_string(),
+            CancellationToken::new(),
+            activity.clone(),
+        ));
+        let seen = |want: bool| {
+            let activity = activity.clone();
+            async move {
+                while activity.lock().unwrap().0 != want {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        let before = activity.lock().unwrap().1;
+        tx.send(json!({"type": "system", "subtype": "background_tasks_changed", "tasks": []}))
+            .await
+            .unwrap();
+        tx.send(json!({"type": "system", "subtype": "init", "session_id": "s1"}))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), seen(true))
+            .await
+            .unwrap();
+        assert!(
+            activity.lock().unwrap().1 > before,
+            "the task's end counts as activity"
+        );
+        tx.send(json!({"type": "result", "subtype": "success", "result": "done"}))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), seen(false))
+            .await
+            .unwrap();
+        reader.abort();
+    }
+
+    /// Lowering the mode reaches a waiting process at once; one that refuses it is ended.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_waiting_process_takes_a_new_mode_at_once_or_is_ended() {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(bin.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let exe = bin.path().join("claude");
+        let log = bin.path().join("modes");
+        crate::provider::write_script(
+            &exe,
+            &format!(
+                r#"#!/bin/sh
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"mode":"plan"'*) echo "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"error\",\"request_id\":\"$id\",\"error\":\"no\"}}}}" ;;
+    *set_permission_mode*) printf '%s\n' "$line" | sed -n 's/.*"mode":"\([^"]*\)".*/\1/p' >> '{log}'
+      echo "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"$id\",\"response\":{{}}}}}}" ;;
+    *) echo "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"$id\",\"response\":{{}}}}}}" ;;
+  esac
+done
+"#,
+                log = log.display()
+            ),
+        );
+        let folder = tempfile::tempdir().unwrap();
+        let mut c = chat();
+        c.folder = folder.path().to_string_lossy().into_owned();
+        c.runtime_mode = RuntimeMode::AutoAcceptEdits;
+        let s = Session::start(exe, None, &mut c, None, 0).await.unwrap();
+        LIVE.lock().unwrap().insert(
+            c.id.clone(),
+            (s.out.clone(), s.tasks.clone(), s.waiters.clone()),
+        );
+        park(&c, s);
+        c.runtime_mode = RuntimeMode::ApprovalRequired;
+        apply_mode(&c).await;
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "default\n");
+        assert_eq!(IDLE.lock().unwrap()[&c.id].session.mode, "default");
+        c.plan = true;
+        apply_mode(&c).await;
+        assert!(
+            !IDLE.lock().unwrap().contains_key(&c.id),
+            "a refused mode ends the process"
+        );
+        close_idle(Some(&c.id));
+    }
+
+    /// A message to a chat whose session Claude no longer has gets its reply at once, from a
+    /// new conversation that knows the chat (as Claude Code 2.1.332 refuses `--resume`).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_session_claude_lost_is_replaced_within_the_same_message() {
+        use crate::cli_chat::{create, get, save, send};
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(bin.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let exe = bin.path().join("claude");
+        crate::provider::write_script(
+            &exe,
+            r#"#!/bin/sh
+case " $* " in *" --resume "*)
+  echo "No conversation found with session ID: gone" >&2
+  echo '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0}'
+  exit 1 ;;
+esac
+case "$*" in *"User: Budget is 5k"*) knows=recap ;; *) knows=nothing ;; esac
+while read -r line; do
+  case "$line" in
+    *'"initialize"'*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"o-1","response":{"claude_code_version":"2.1.332"}}}' ;;
+    *) echo '{"type":"system","subtype":"init","session_id":"s2"}'
+       echo '{"type":"user","isReplay":true,"uuid":"e1","message":{"role":"user","content":"(echo)"}}'
+       echo "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"$knows\"}" ;;
+  esac
+done
+"#,
+        );
+        let trusted = crate::provider::verify_executable(&exe).unwrap();
+        let store = Store::open(&data.path().join("db")).await.unwrap();
+        store
+            .upsert_profile(
+                ProviderKind::ClaudeCode,
+                "Claude Code",
+                trusted.path.to_str().unwrap(),
+                &trusted.fingerprint,
+            )
+            .await
+            .unwrap();
+        let dir = data.path();
+        let c = create(
+            dir,
+            &dir.join("files"),
+            ProviderKind::ClaudeCode,
+            None,
+            "",
+            folder.path().to_str(),
+        )
+        .unwrap();
+        let mut saved = get(dir, &c.id).unwrap();
+        saved.session = Some("gone".into());
+        saved.messages = vec![
+            Message {
+                role: "user".into(),
+                text: "Budget is 5k".into(),
+                ..Default::default()
+            },
+            Message {
+                role: "assistant".into(),
+                text: "Noted.".into(),
+                ..Default::default()
+            },
+        ];
+        save(dir, &saved).unwrap();
+        let chat = send(
+            &store,
+            dir,
+            &c.id,
+            None,
+            "/tidy the folder",
+            &[],
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let reply = chat.messages.last().unwrap();
+        assert_eq!(
+            (reply.text.as_str(), reply.error.as_deref()),
+            ("recap", None)
+        );
+        assert_eq!(chat.session.as_deref(), Some("s2"));
+        close_idle(Some(&c.id));
+    }
+
+    /// A Claude Code older than Orkivo supports: the message is not sent and not kept, and the
+    /// app gets `UNSUPPORTED`, to offer the update.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_message_to_a_cli_too_old_stays_unsent() {
+        use crate::cli_chat::{create, get, send};
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(bin.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let exe = bin.path().join("claude");
+        crate::provider::write_script(
+            &exe,
+            r#"#!/bin/sh
+while read -r line; do
+  echo '{"type":"control_response","response":{"subtype":"success","request_id":"o-1","response":{"claude_code_version":"1.0.0"}}}'
+done
+"#,
+        );
+        let trusted = crate::provider::verify_executable(&exe).unwrap();
+        let store = Store::open(&data.path().join("db")).await.unwrap();
+        store
+            .upsert_profile(
+                ProviderKind::ClaudeCode,
+                "Claude Code",
+                trusted.path.to_str().unwrap(),
+                &trusted.fingerprint,
+            )
+            .await
+            .unwrap();
+        let dir = data.path();
+        let c = create(
+            dir,
+            &dir.join("files"),
+            ProviderKind::ClaudeCode,
+            None,
+            "",
+            folder.path().to_str(),
+        )
+        .unwrap();
+        let e = send(
+            &store,
+            dir,
+            &c.id,
+            None,
+            "hi",
+            &[],
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.code(), "UNSUPPORTED");
+        assert!(get(dir, &c.id).unwrap().messages.is_empty());
+    }
+
     /// A stand-in for Claude's control protocol: each reply is its process id and some flags.
     #[cfg(unix)]
     #[tokio::test]
@@ -2204,15 +2831,17 @@ mod tests {
 flags=
 for a in "$@"; do case "$a" in --resume|--strict-mcp-config) flags="$flags $a" ;; esac; done
 init='{"type":"system","subtype":"init","session_id":"s1"}'
+# As Claude Code does: a reply to a message starts with its echo; one it starts by itself has none.
+echo='{"type":"user","isReplay":true,"uuid":"e1","message":{"role":"user","content":"(echo)"}}'
 while read -r line; do
   case "$line" in
     *'"initialize"'*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"o-1","response":{"claude_code_version":"2.1.332"}}}' ;;
     *'"interrupt"'*) echo '{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"s1"}' ;;
-    *hang*) echo "$init" ;;
-    *background*) echo "$init"; echo "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"$$\"}"
+    *hang*) echo "$init"; echo "$echo" ;;
+    *background*) echo "$init"; echo "$echo"; echo "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"$$\"}"
       echo "$init"; echo '{"type":"result","subtype":"success","result":"The task finished."}' ;;
-    *fail*) echo "$init"; echo '{"type":"result","subtype":"error","is_error":true,"result":"nope"}' ;;
-    *) echo "$init"; echo "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"$$$flags\"}" ;;
+    *fail*) echo "$init"; echo "$echo"; echo '{"type":"result","subtype":"error","is_error":true,"result":"nope"}' ;;
+    *) echo "$init"; echo "$echo"; echo "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"$$$flags\"}" ;;
   esac
 done
 "#,
@@ -2258,7 +2887,8 @@ done
         let off = ask("three", &go).await;
         assert_ne!(pid(&off), pid(&first));
         assert!(off.text.contains("--strict-mcp-config") && off.text.contains("--resume"));
-        set_memory(dir, &c.id, "Use metric units.").unwrap();
+        let read = crate::cli_chat::get_memory(dir, &c.id).unwrap();
+        set_memory(dir, &c.id, &read, "Use metric units.").unwrap();
         let memory = ask("four", &go).await;
         assert_ne!(pid(&memory), pid(&off));
 
@@ -2268,7 +2898,11 @@ done
             tokio::time::sleep(Duration::from_millis(200)).await;
             stop.cancel();
         });
-        assert!(stopped.error.unwrap().contains("Stopped"));
+        assert_eq!(
+            (stopped.stopped, stopped.error),
+            (true, None),
+            "stopped, not failed"
+        );
         assert!(waiting());
         assert_eq!(pid(&ask("five", &go).await), pid(&memory));
         assert!(ask("fail", &go).await.error.unwrap().contains("nope"));
@@ -2318,7 +2952,9 @@ done
             !out.stdout.is_empty()
         };
         assert!(!alive("^sleep 30[23]$"), "end other `sleep 302/303` first");
-        let mut s = Session::start(program, None, &c, None, 0).await.unwrap();
+        let mut s = Session::start(program, None, &mut c, None, 0)
+            .await
+            .unwrap();
         let none = CancellationToken::new();
         let background = |n: u32| {
             format!(
@@ -2370,7 +3006,7 @@ done
             .to_string_lossy()
             .into_owned();
         let file = dir.path().join("a.txt");
-        let mut s = Session::start(program.clone(), None, &c, None, 0)
+        let mut s = Session::start(program.clone(), None, &mut c, None, 0)
             .await
             .unwrap();
         let none = CancellationToken::new();
@@ -2439,7 +3075,9 @@ done
         close_idle(Some(&c.id));
         c.resume_at = Some(reply1);
         c.messages.truncate(2);
-        let mut s = Session::start(program, None, &c, None, 1).await.unwrap();
+        let mut s = Session::start(program, None, &mut c, None, 1)
+            .await
+            .unwrap();
         let first_session = c.session.clone();
         ask(&mut s, &mut c, "Without using tools: what was the last word you replied with before this message? Reply with that word only.", None).await;
         assert!(
@@ -2484,7 +3122,9 @@ done
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        let mut s = Session::start(program, None, &c, None, 0).await.unwrap();
+        let mut s = Session::start(program, None, &mut c, None, 0)
+            .await
+            .unwrap();
         let none = CancellationToken::new();
         let answer = |allow: bool| {
             move |ev: &ChatEvent| {

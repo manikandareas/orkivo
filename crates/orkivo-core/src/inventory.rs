@@ -133,6 +133,17 @@ pub async fn installed(
     kind: ProviderKind,
     config_dir: Option<&str>,
 ) -> Result<Inventory> {
+    // Only Claude Code's project folder is verified; Codex project Skills are not listed yet.
+    inventory(store, kind, config_dir, kind == ProviderKind::ClaudeCode).await
+}
+
+/// The account's plugins and Skills; with `workspaces`, also every workspace's project Skills.
+async fn inventory(
+    store: &Store,
+    kind: ProviderKind,
+    config_dir: Option<&str>,
+    workspaces: bool,
+) -> Result<Inventory> {
     let caps = support(kind);
     require(kind, caps.skills)?;
     let dir = home(kind, config_dir)?;
@@ -156,23 +167,21 @@ pub async fn installed(
         Ok(p) => (p, None),
         Err(e) => (vec![], Some(e.to_string())),
     };
-    let projects: Vec<(String, PathBuf)> = store
-        .list_workspaces()
-        .await?
-        .into_iter()
-        .filter_map(|w| Some((w.name, PathBuf::from(w.root_path?))))
-        .collect();
+    let projects: Vec<(String, PathBuf)> = if workspaces {
+        store
+            .list_workspaces()
+            .await?
+            .into_iter()
+            .filter_map(|w| Some((w.name, PathBuf::from(w.root_path?))))
+            .collect()
+    } else {
+        vec![]
+    };
     let plugin_dirs: Vec<(String, PathBuf)> = plugins
         .iter()
         .filter_map(|p| Some((p.id.clone(), PathBuf::from(p.install_path.as_ref()?))))
         .collect();
     let skills_dir = dir.join("skills");
-    // Only Claude Code's project folder is verified; Codex project Skills are not listed yet.
-    let projects = if kind == ProviderKind::ClaudeCode {
-        projects
-    } else {
-        vec![]
-    };
     let skills = tokio::task::spawn_blocking(move || {
         let mut all = read_skills(&skills_dir, "account", None);
         // Codex ships built-in Skills in `skills/.system`.
@@ -212,12 +221,9 @@ pub async fn chat_skills(
     config_dir: Option<&str>,
     folder: Option<&str>,
 ) -> Result<Vec<SkillItem>> {
-    let mut skills: Vec<SkillItem> = installed(store, kind, config_dir)
-        .await?
-        .skills
-        .into_iter()
-        .filter(|s| s.source != "project")
-        .collect();
+    // Without the workspaces' project Skills: they are not loaded there, and would take the
+    // room of the account's own in the limit.
+    let mut skills = inventory(store, kind, config_dir, false).await?.skills;
     if kind == ProviderKind::ClaudeCode
         && let Some(folder) = folder
     {
@@ -371,10 +377,12 @@ pub(crate) async fn cli_command(
     crate::no_window(cmd.as_std_mut());
     cmd.kill_on_drop(true);
     // The default login is the provider's own folder (`home`), never one inherited from a shell.
-    match config_dir {
-        Some(d) => cmd.env(kind.home_env(), d),
-        None => cmd.env_remove(kind.home_env()),
-    };
+    for v in kind.cleared_env() {
+        cmd.env_remove(v);
+    }
+    if let Some(d) = config_dir {
+        cmd.env(kind.home_env(), d);
+    }
     Ok(cmd)
 }
 
@@ -498,6 +506,57 @@ fn read_skills(dir: &Path, source: &'static str, origin: Option<&str>) -> Vec<Sk
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_chats_skills_are_never_crowded_out_by_other_workspaces() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("db")).await.unwrap();
+        let skill = |dir: &Path, name: &str| {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::write(
+                dir.join(name).join("SKILL.md"),
+                format!("---\nname: {name}\n---\n"),
+            )
+            .unwrap();
+        };
+        let home = tmp.path().join("home");
+        skill(&home.join("skills"), "zz-mine");
+        let other = tmp.path().join("other");
+        for i in 0..MAX_SKILLS {
+            skill(&other.join(".claude/skills"), &format!("p{i}"));
+        }
+        store
+            .create_workspace(crate::storage::NewWorkspace {
+                name: "other".into(),
+                root_path: Some(other.to_string_lossy().into_owned()),
+                category: None,
+            })
+            .await
+            .unwrap();
+        let home = home.to_string_lossy().into_owned();
+        let chat = chat_skills(&store, ProviderKind::ClaudeCode, Some(&home), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            chat.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["zz-mine"]
+        );
+        // Settings still lists every workspace's project Skills.
+        let all = installed(&store, ProviderKind::ClaudeCode, Some(&home))
+            .await
+            .unwrap();
+        assert!(all.skills.iter().any(|s| s.source == "project"));
+    }
+
+    #[test]
+    fn a_frontmatter_value_loses_either_kind_of_quotes() {
+        let head = "---\nname: 'tdd'\ndescription: \"Test first\"\n---\nbody";
+        assert_eq!(frontmatter(head, "name:").as_deref(), Some("tdd"));
+        assert_eq!(
+            frontmatter(head, "description:").as_deref(),
+            Some("Test first")
+        );
+    }
 
     #[test]
     fn parses_cli_json_and_skills() {
@@ -636,7 +695,7 @@ pub(crate) fn frontmatter(head: &str, key: &str) -> Option<String> {
         .find_map(|l| l.strip_prefix(key))
         .map(|v| {
             v.trim()
-                .trim_matches('"')
+                .trim_matches(|c| c == '"' || c == '\'')
                 .chars()
                 .take(MAX_DESCRIPTION)
                 .collect::<String>()

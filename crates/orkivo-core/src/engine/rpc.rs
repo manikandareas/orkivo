@@ -94,18 +94,20 @@ impl Rpc {
                             .as_u64()
                             .and_then(|id| router.waiting.lock().unwrap().remove(&id));
                         if let Some(waiter) = waiter {
-                            let _ = waiter.send(match frame.get("error") {
-                                Some(e) => Err(RpcError::Remote {
-                                    code: e["code"].as_i64().unwrap_or(0),
-                                    message: e["message"]
-                                        .as_str()
-                                        .unwrap_or("the CLI reported an error")
-                                        .chars()
-                                        .take(MESSAGE_CHARS)
-                                        .collect(),
-                                }),
-                                None => Ok(frame.get("result").cloned().unwrap_or(Value::Null)),
-                            });
+                            // `"error": null` is no error (JSON-RPC 2.0).
+                            let _ =
+                                waiter.send(match frame.get("error").filter(|e| !e.is_null()) {
+                                    Some(e) => Err(RpcError::Remote {
+                                        code: e["code"].as_i64().unwrap_or(0),
+                                        message: e["message"]
+                                            .as_str()
+                                            .unwrap_or("the CLI reported an error")
+                                            .chars()
+                                            .take(MESSAGE_CHARS)
+                                            .collect(),
+                                    }),
+                                    None => Ok(frame.get("result").cloned().unwrap_or(Value::Null)),
+                                });
                         }
                         continue;
                     }
@@ -127,9 +129,18 @@ impl Rpc {
     }
 
     pub async fn request(&self, method: &str, params: Value, timeout: Duration) -> Reply {
+        /// Forgets the request however it ends: answered, timed out, or dropped by a caller that
+        /// stopped waiting (a `select!` it lost, a stopped turn).
+        struct Waiting<'a>(&'a Pending, u64);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.waiting.lock().unwrap().remove(&self.1);
+            }
+        }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.waiting.lock().unwrap().insert(id, tx);
+        let _waiting = Waiting(&self.pending, id);
         if self.pending.closed.load(Ordering::SeqCst)
             || self
                 .out
@@ -137,16 +148,12 @@ impl Rpc {
                 .await
                 .is_err()
         {
-            self.pending.waiting.lock().unwrap().remove(&id);
             return Err(RpcError::Closed);
         }
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(_)) => Err(RpcError::Closed),
-            Err(_) => {
-                self.pending.waiting.lock().unwrap().remove(&id);
-                Err(RpcError::Timeout)
-            }
+            Err(_) => Err(RpcError::Timeout),
         }
     }
 
@@ -233,6 +240,29 @@ mod tests {
                 message: "thread not found".into()
             })
         );
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_null_error_is_an_answer_and_a_dropped_request_is_forgotten() {
+        let (rpc, _incoming, server) = client(concat!(
+            r#"{"type":"expect_outbound","frame":{"id":1,"method":"a","params":{}}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"id":1,"result":{"ok":true},"error":null}}"#,
+            "\n",
+            r#"{"type":"expect_outbound","frame":{"id":2,"method":"b","params":{}}}"#,
+            "\n",
+        ));
+        let ok = rpc.request("a", json!({}), SECOND).await.unwrap();
+        assert_eq!(ok, json!({"ok": true}));
+        // The caller stops waiting (a select! it lost): nothing stays behind for it.
+        let gave_up = tokio::time::timeout(
+            Duration::from_millis(50),
+            rpc.request("b", json!({}), SECOND),
+        )
+        .await;
+        assert!(gave_up.is_err());
+        assert!(rpc.pending.waiting.lock().unwrap().is_empty());
         server.finish().await;
     }
 

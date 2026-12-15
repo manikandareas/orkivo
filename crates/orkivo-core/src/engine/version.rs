@@ -12,18 +12,18 @@ pub fn floor(kind: ProviderKind) -> Version {
     }
 }
 
-/// The first `x.y.z` in `text`, as CLIs report it: `codex-cli 0.177.4`, Codex's `initialize`
-/// user agent `orkivo/0.177.4 (Mac OS 26.3.0; arm64)`, or Claude's `2.1.332`.
+/// The version in what a CLI reports, as `x.y.z`: `codex-cli 0.177.4`, Codex's `initialize`
+/// user agent `orkivo/0.177.4 (Mac OS 26.3.0; arm64)`, or Claude's `2.1.332`. Only the first
+/// dotted number counts: when it is not `x.y.z`, the version is unreadable, never one found
+/// further on (the OS version in a user agent).
 pub fn parse(text: &str) -> Option<Version> {
-    text.split(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .find_map(|word| {
-            let mut parts = word.split('.');
-            Some((
-                parts.next()?.parse().ok()?,
-                parts.next()?.parse().ok()?,
-                parts.next()?.parse().ok()?,
-            ))
-        })
+    let word = text
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .map(|w| w.trim_matches('.'))
+        .find(|w| w.contains('.'))?;
+    let mut parts = word.split('.').map(|p| p.parse().ok());
+    let v = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(v)
 }
 
 /// Refuses a CLI older than the floor. A version that cannot be read is allowed, as detection
@@ -57,6 +57,9 @@ mod tests {
         assert_eq!(parse("0.180.0-alpha.1"), Some((0, 180, 0)));
         assert_eq!(parse("no version"), None);
         assert_eq!(parse("v2.1"), None);
+        // A short CLI version is unreadable, not the OS version after it; four parts are no CLI's.
+        assert_eq!(parse("orkivo/0.173 (Mac OS 26.3.0; arm64)"), None);
+        assert_eq!(parse("10.0.22631.1"), None);
     }
 
     #[test]

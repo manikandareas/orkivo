@@ -100,16 +100,26 @@ const EXTENSIONS = new Map(BY_EXTENSION.flatMap(([icon, exts]) => exts.map((e) =
 
 /** Whole file names that have their own icon, matched before the extension (any case). */
 const NAMES = new Map<string, string>([
-  ["package.json", nodejs], ["package-lock.json", nodejs], ["dockerfile", docker], ["makefile", makefile],
+  ["package.json", nodejs], ["package-lock.json", nodejs], ["makefile", makefile],
   [".gitignore", git], [".gitattributes", git], [".gitmodules", git], ["readme.md", readme], ["changelog.md", changelog],
-  ["license", certificate], ["license.md", certificate], ["license.txt", certificate], ["tsconfig.json", tsconfig],
-  ["vite.config.ts", vite], ["vite.config.js", vite], ["eslint.config.js", eslint], [".prettierrc", prettier],
-  ["tailwind.config.js", tailwind], ["tailwind.config.ts", tailwind],
+  ["license", certificate], ["license.md", certificate], ["license.txt", certificate], [".prettierrc", prettier],
 ]);
+
+/** Families of names (`.env.local`, `tsconfig.app.json`, `vite.config.mts`), after the whole names. */
+const SCRIPT = String.raw`\.[cm]?[jt]s`;
+const FAMILIES: [RegExp, string][] = [
+  [/^\.env(\..+)?$/, tune],
+  [/^tsconfig(\..+)?\.json$/, tsconfig],
+  [/^(dockerfile(\..+)?|.+\.dockerfile)$/, docker],
+  [new RegExp(`^vite\\.config${SCRIPT}$`), vite],
+  [new RegExp(`^eslint\\.config${SCRIPT}$`), eslint],
+  [new RegExp(`^tailwind\\.config${SCRIPT}$`), tailwind],
+];
 
 /** The icon (an image URL) for a file path, by its name, then its extension; a plain file otherwise. */
 export function fileIcon(path: string): string {
   const name = (path.split(/[\\/]/).at(-1) ?? path).toLowerCase();
   const dot = name.lastIndexOf(".");
-  return NAMES.get(name) ?? (dot >= 0 ? EXTENSIONS.get(name.slice(dot + 1)) : undefined) ?? file;
+  return NAMES.get(name) ?? FAMILIES.find(([pattern]) => pattern.test(name))?.[1]
+    ?? (dot >= 0 ? EXTENSIONS.get(name.slice(dot + 1)) : undefined) ?? file;
 }

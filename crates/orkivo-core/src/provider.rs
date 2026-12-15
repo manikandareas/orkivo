@@ -45,6 +45,26 @@ impl ProviderKind {
         }
     }
 
+    /// Variables a provider process must not inherit from Orkivo's environment: the home folder
+    /// (set again for an account), keys that would replace the account's own login, and what a
+    /// Claude Code that launched Orkivo leaves behind (T3 Code clears the same, `ClaudeHome.ts`).
+    pub fn cleared_env(self) -> &'static [&'static str] {
+        match self {
+            ProviderKind::ClaudeCode => &[
+                "CLAUDE_CONFIG_DIR",
+                "CLAUDECODE",
+                "CLAUDE_CODE_SESSION_ID",
+                "CLAUDE_CODE_ENTRYPOINT",
+            ],
+            ProviderKind::Codex => &[
+                "CODEX_HOME",
+                "OPENAI_API_KEY",
+                "CODEX_API_KEY",
+                "CODEX_ACCESS_TOKEN",
+            ],
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             ProviderKind::ClaudeCode => "Claude Code",
@@ -173,7 +193,7 @@ fn installer_dirs() -> Vec<PathBuf> {
 
 /// Finds the provider executable on a PATH-style value.
 pub fn locate(kind: ProviderKind, search_path: Option<&OsStr>) -> Option<PathBuf> {
-    which::which_in(kind.executable(), search_path, std::env::temp_dir()).ok()
+    which::which_in(kind.executable(), search_path, crate::work_dir()).ok()
 }
 
 pub fn detect_all() -> Vec<ProviderStatus> {
@@ -374,6 +394,16 @@ mod search_path_tests {
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[test]
+    fn a_provider_process_never_inherits_a_home_folder_or_another_login() {
+        use super::ProviderKind::{ClaudeCode, Codex};
+        for kind in [ClaudeCode, Codex] {
+            assert!(kind.cleared_env().contains(&kind.home_env()), "{kind:?}");
+        }
+        assert!(ClaudeCode.cleared_env().contains(&"CLAUDECODE"));
+        assert!(Codex.cleared_env().contains(&"OPENAI_API_KEY"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn only_a_group_without_other_members_counts_as_private() {

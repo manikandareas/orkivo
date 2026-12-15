@@ -334,7 +334,7 @@ impl Supervisor {
         self.store
             .set_session_state(&id, SessionState::Starting, None)
             .await?;
-        let pty = match pty::spawn(&argv, &cwd, &env, &[kind.home_env()], rows, cols) {
+        let pty = match pty::spawn(&argv, &cwd, &env, kind.cleared_env(), rows, cols) {
             Ok(p) => p,
             Err(e) => {
                 self.store

@@ -149,6 +149,9 @@ pub struct Message {
     /// message uuid (the reply's last assistant message, or the user message).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
+    /// The user stopped this reply (Stop): it ended early, but nothing failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
 }
 
 /// Step kind of the marker a compaction leaves in the chat.
@@ -247,7 +250,8 @@ fn check_id(id: &str) -> Result<&str> {
 }
 
 /// A model alias or id the CLI gets as one argument.
-fn check_model(model: &str) -> Result<&str> {
+/// A model id as later passed to the CLI (`--model`, `model`): also what a listed model must be.
+pub(crate) fn check_model(model: &str) -> Result<&str> {
     let ok = model.len() <= 100
         && model
             .chars()
@@ -309,7 +313,7 @@ pub fn delete(dir: &Path, id: &str) -> Result<()> {
 
 /// New chat. `folder` None makes a private empty folder under `files_dir`.
 /// The folder's instructions file every chat there reads: `CLAUDE.md` or `AGENTS.md` (Codex).
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectMemory {
     pub file: String,
@@ -335,27 +339,41 @@ fn memory_path(chat: &Chat) -> Result<PathBuf> {
 
 pub fn get_memory(dir: &Path, id: &str) -> Result<ProjectMemory> {
     let path = memory_path(&get(dir, id)?)?;
-    let content = match std::fs::metadata(&path) {
-        Ok(m) if m.len() > MAX_MEMORY => {
-            return Err(Error::InvalidInput(
-                "The file is larger than 256 KB.".into(),
-            ));
-        }
-        Ok(_) => std::fs::read_to_string(&path)?,
-        Err(_) => String::new(),
-    };
     Ok(ProjectMemory {
+        content: read_memory(&path)?,
         file: path.to_string_lossy().into_owned(),
-        content,
     })
 }
 
-/// Writes the instructions file (created if missing); other files are untouched.
-pub fn set_memory(dir: &Path, id: &str, content: &str) -> Result<ProjectMemory> {
+fn read_memory(path: &Path) -> Result<String> {
+    match std::fs::metadata(path) {
+        Ok(m) if m.len() > MAX_MEMORY => Err(Error::InvalidInput(
+            "The file is larger than 256 KB.".into(),
+        )),
+        Ok(_) => Ok(std::fs::read_to_string(path)?),
+        Err(_) => Ok(String::new()),
+    }
+}
+
+/// Writes the instructions file (created if missing); other files are untouched. `read` is what
+/// the editor showed: the write is refused when the chat's file is another one now (its provider
+/// changed) or someone changed it since, so neither is overwritten with text meant for the other.
+pub fn set_memory(
+    dir: &Path,
+    id: &str,
+    read: &ProjectMemory,
+    content: &str,
+) -> Result<ProjectMemory> {
     if content.len() as u64 > MAX_MEMORY {
         return Err(Error::InvalidInput("Keep it under 256 KB.".into()));
     }
     let path = memory_path(&get(dir, id)?)?;
+    if path.to_string_lossy() != read.file || read_memory(&path)? != read.content {
+        return Err(Error::Conflict(
+            "The project memory changed since you opened it. Open it again to see the new text."
+                .into(),
+        ));
+    }
     std::fs::write(&path, content)?;
     Ok(ProjectMemory {
         file: path.to_string_lossy().into_owned(),
@@ -448,6 +466,18 @@ pub fn set_target(
 
 const MAX_RECAP: usize = 24 * 1024;
 
+/// What a provider starting a new conversation for the chat is told about it: the messages
+/// before the one it now answers (the last, when it is the user's). Each engine puts it where
+/// it reaches the model without changing the message: Claude's system prompt (a `/skill` must
+/// stay at the start of the message), the start of the input for Codex.
+pub(crate) fn recap_for_new_session(chat: &Chat) -> Option<String> {
+    let earlier = match chat.messages.last() {
+        Some(m) if m.role == "user" => &chat.messages[..chat.messages.len() - 1],
+        _ => &chat.messages[..],
+    };
+    recap(earlier)
+}
+
 /// The latest messages as plain text (at most `MAX_RECAP`), for a chat that lost its session.
 fn recap(messages: &[Message]) -> Option<String> {
     let mut lines: Vec<String> = Vec::new();
@@ -484,6 +514,36 @@ fn fix_folder(chat: &mut Chat) {
             chat.session = None;
         }
     }
+}
+
+/// `create`, then its effort and MCP setting: with all of them or not at all, so a setting that
+/// fails (an effort the CLI would refuse) leaves no empty chat behind.
+#[allow(clippy::too_many_arguments)] // a new chat's settings; grouping them adds nothing.
+pub fn create_with(
+    dir: &Path,
+    files_dir: &Path,
+    provider: ProviderKind,
+    account_id: Option<String>,
+    model: &str,
+    folder: Option<&str>,
+    effort: &str,
+    mcp_off: bool,
+) -> Result<Chat> {
+    let chat = create(dir, files_dir, provider, account_id, model, folder)?;
+    let set = (|| {
+        let mut set = chat.clone();
+        if !effort.is_empty() {
+            set = set_effort(dir, &chat.id, effort)?;
+        }
+        if mcp_off && provider == ProviderKind::ClaudeCode {
+            set = set_mcp_off(dir, &chat.id, true)?;
+        }
+        Ok(set)
+    })();
+    if set.is_err() {
+        let _ = delete(dir, &chat.id);
+    }
+    set
 }
 
 pub fn create(
@@ -581,11 +641,6 @@ pub async fn send(
             prompt.push_str(&format!("\n- {}", p.to_string_lossy()));
         }
     }
-    if chat.session.is_none()
-        && let Some(r) = recap(&chat.messages)
-    {
-        prompt.insert_str(0, &r);
-    }
     if chat.messages.is_empty() {
         chat.title = title_from(if text.is_empty() { &names[0] } else { text });
     }
@@ -613,8 +668,13 @@ pub async fn send(
         &mut emit,
     )
     .await;
-    if let Err(e) = outcome {
-        reply.error = Some(e.to_string());
+    match outcome {
+        // The CLI is too old to run any chat: the message stays unsent, like one refused before
+        // it ran (an untrusted executable), so the app can offer the update and send it again.
+        Err(e @ Error::Unsupported(_)) => return Err(e),
+        Err(_) if cancel.is_cancelled() => reply.stopped = true,
+        Err(e) => reply.error = Some(e.to_string()),
+        Ok(()) => {}
     }
     chat.messages.push(reply);
     chat.updated_at = now_ms();
@@ -624,23 +684,40 @@ pub async fn send(
 
 const MAX_SKILLS_PER_MESSAGE: usize = 5;
 
-/// `$name` words of a message, as Codex marks a Skill (at most 5, each once).
+/// `$name` words of a message, as Codex marks a Skill: each once, in order, at most 100 (only
+/// those naming an installed Skill count toward its limit, see `resolve_skills`). Code (in
+/// backticks or a fenced block) is text, not a mention; punctuation around a word is not part
+/// of the name.
 fn skill_mentions(text: &str) -> Vec<&str> {
     let mut out: Vec<&str> = Vec::new();
-    for word in text.split_whitespace() {
-        let Some(name) = word.strip_prefix('$') else {
+    let mut fenced = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
             continue;
-        };
-        let name = name.trim_end_matches(|c: char| ".,;:!?)".contains(c));
-        let ok = !name.is_empty()
-            && name.len() <= 128
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_:".contains(c));
-        if ok && !out.contains(&name) {
-            out.push(name);
-            if out.len() == MAX_SKILLS_PER_MESSAGE {
-                break;
+        }
+        if fenced {
+            continue;
+        }
+        // Inline code sits between backticks: every other piece of the line.
+        for prose in line.split('`').step_by(2) {
+            for word in prose.split_whitespace() {
+                let word = word.trim_start_matches(|c: char| "([{\"'".contains(c));
+                let Some(name) = word.strip_prefix('$') else {
+                    continue;
+                };
+                let name = name.trim_end_matches(|c: char| ".,;:!?)]}\"'".contains(c));
+                let ok = !name.is_empty()
+                    && name.len() <= 128
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-_:".contains(c));
+                if ok && !out.contains(&name) {
+                    out.push(name);
+                    if out.len() == 100 {
+                        return out;
+                    }
+                }
             }
         }
     }
@@ -655,7 +732,7 @@ async fn resolve_skills(
     chat: &Chat,
     home: Option<&str>,
     text: &str,
-) -> Result<Vec<(String, PathBuf)>> {
+) -> Result<Vec<(String, String)>> {
     let names = skill_mentions(text);
     if names.is_empty() || chat.provider != ProviderKind::Codex {
         return Ok(vec![]);
@@ -665,7 +742,10 @@ async fn resolve_skills(
     Ok(names
         .into_iter()
         .filter_map(|n| installed.iter().find(|s| s.name == n))
-        .map(|s| (s.name.clone(), s.path.clone()))
+        // Codex takes the path as a string: one that is not valid UTF-8 cannot be sent.
+        .filter_map(|s| Some((s.name.clone(), s.path.to_str()?.to_owned())))
+        // Counted among Skills only: prices or `$HOME` before a Skill never push it out.
+        .take(MAX_SKILLS_PER_MESSAGE)
         .collect())
 }
 
@@ -689,7 +769,8 @@ pub fn find_files(folder: &str, query: &str) -> Result<Vec<String>> {
         return Err(Error::InvalidInput("The search is too long.".into()));
     }
     let root = validate_dir(folder)?;
-    let query = query.to_lowercase();
+    // Results use `/`, so a Windows user typing `src\app` matches them too.
+    let query = query.replace('\\', "/").to_lowercase();
     let mut out = Vec::new();
     let mut scanned = 0;
     let mut queue = std::collections::VecDeque::from([root.clone()]);
@@ -697,17 +778,23 @@ pub fn find_files(folder: &str, query: &str) -> Result<Vec<String>> {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        let mut entries: Vec<_> = entries.flatten().collect();
+        // Sorted for a stable order, but never more read than the scan may still look at.
+        let mut entries: Vec<_> = entries
+            .flatten()
+            .take(MAX_FILES_SCANNED + 1 - scanned)
+            .collect();
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             scanned += 1;
             if scanned > MAX_FILES_SCANNED {
                 return Ok(out);
             }
+            // Not `is_dir` on the path: a symlink, or a junction on Windows, is not followed.
             let Ok(kind) = e.file_type() else { continue };
             let name = e.file_name().to_string_lossy().into_owned();
             if kind.is_dir() {
-                if !SKIPPED_DIRS.contains(&name.as_str()) {
+                // Any case: `Node_Modules` is the same folder on macOS and Windows.
+                if !SKIPPED_DIRS.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
                     queue.push_back(e.path());
                 }
             } else if kind.is_file() {
@@ -739,13 +826,16 @@ pub async fn compact(
     mut emit: impl FnMut(ChatEvent),
 ) -> Result<Chat> {
     let mut chat = get(dir, id)?;
+    // As for a message: an old folder form drops a Claude session, and a CLI that changed or is
+    // no longer trusted is refused here, so the app can ask to confirm it again.
+    fix_folder(&mut chat);
     if chat.session.is_none() {
         return Err(Error::InvalidInput(
             "There is nothing to compact yet.".into(),
         ));
     }
-    fix_folder(&mut chat);
     validate_dir(&chat.folder)?;
+    cli_command(store, chat.provider, home).await?;
     let mut reply = Message {
         role: "assistant".into(),
         ..Default::default()
@@ -763,6 +853,8 @@ pub async fn compact(
     )
     .await;
     match outcome {
+        Err(e @ Error::Unsupported(_)) => return Err(e),
+        Err(_) if cancel.is_cancelled() => reply.stopped = true,
         Err(e) => reply.error = Some(e.to_string()),
         Ok(()) => {
             // Claude reports nothing that marks it in the reply.
@@ -819,7 +911,7 @@ async fn run(
     chat: &mut Chat,
     home: Option<&str>,
     prompt: Option<&str>,
-    skills: &[(String, PathBuf)],
+    skills: &[(String, String)],
     extra_dir: Option<&str>,
     cancel: &CancellationToken,
     reply: &mut Message,
@@ -980,6 +1072,11 @@ pub async fn fork(
         messages: chat.messages[..=index].to_vec(),
         updated_at: now_ms(),
         resume_at: None,
+        // Full access is confirmed per chat; the fork is another chat, so it asks first again.
+        runtime_mode: match chat.runtime_mode {
+            RuntimeMode::FullAccess => RuntimeMode::ApprovalRequired,
+            mode => mode,
+        },
         ..chat.clone()
     };
     match chat.provider {
@@ -1009,7 +1106,7 @@ pub async fn fork(
 /// Renames the chat; the provider's own list follows while its CLI runs.
 pub async fn rename(dir: &Path, id: &str, home: Option<&str>, title: &str) -> Result<Chat> {
     let title = title.trim();
-    if title.is_empty() || title.chars().count() > 200 || title.contains(['\n', '\r']) {
+    if title.is_empty() || title.chars().count() > 200 || title.chars().any(char::is_control) {
         return Err(Error::InvalidInput(
             "Use one line of at most 200 characters.".into(),
         ));
@@ -1045,7 +1142,7 @@ pub async fn mcp_status(
 
 /// Connects an MCP server of the chat's running CLI again (Codex reloads all of them).
 pub async fn mcp_reconnect(dir: &Path, id: &str, home: Option<&str>, name: &str) -> Result<()> {
-    if name.is_empty() || name.len() > 100 || name.contains(['\n', '\r']) {
+    if name.is_empty() || name.len() > 100 || name.chars().any(char::is_control) {
         return Err(Error::InvalidInput("invalid MCP server name".into()));
     }
     let chat = get(dir, id)?;
@@ -1078,6 +1175,16 @@ pub async fn stop_tasks(
         (ProviderKind::ClaudeCode, _) => claude::stop_tasks(&chat.id, task).await,
         (ProviderKind::Codex, Some(thread)) => codex::stop_tasks(home, thread, task).await,
         (ProviderKind::Codex, None) => Ok(()),
+    }
+}
+
+/// The chat's tab closed: a Codex thread stops streaming to its app-server (docs §8); what it
+/// left running stays, listed and stoppable when the chat opens again.
+pub async fn close(dir: &Path, id: &str, home: Option<&str>) -> Result<()> {
+    let chat = get(dir, id)?;
+    match (chat.provider, &chat.session) {
+        (ProviderKind::Codex, Some(thread)) => codex::unsubscribe(home, thread).await,
+        _ => Ok(()),
     }
 }
 
@@ -1232,9 +1339,18 @@ mod tests {
             "a user message"
         );
 
-        // A fork is a new chat continuing from the reply; the original is unchanged.
-        save(dir, &c).unwrap();
+        // A fork is a new chat continuing from the reply; the original is unchanged. Full access
+        // was confirmed for the original only: the fork asks first.
+        let mut full = c.clone();
+        full.runtime_mode = RuntimeMode::FullAccess;
+        save(dir, &full).unwrap();
         let f = fork(&store, dir, &c.id, None, 1).await.unwrap();
+        assert_eq!(f.runtime_mode, RuntimeMode::ApprovalRequired);
+        assert_eq!(
+            get(dir, &c.id).unwrap().runtime_mode,
+            RuntimeMode::FullAccess
+        );
+        save(dir, &c).unwrap();
         assert_ne!(f.id, c.id);
         assert_eq!((f.messages.len(), f.resume_at.as_deref()), (2, Some("a1")));
         assert_eq!(f.title, "t (fork)");
@@ -1387,8 +1503,12 @@ mod tests {
             Some(folder_s),
         )
         .unwrap();
-        assert_eq!(get_memory(data.path(), &c.id).unwrap().content, "");
-        set_memory(data.path(), &c.id, "Use metric units.").unwrap();
+        let read = get_memory(data.path(), &c.id).unwrap();
+        assert_eq!(read.content, "");
+        set_memory(data.path(), &c.id, &read, "Use metric units.").unwrap();
+        // Text read before that save is stale now, and would overwrite it.
+        let stale = set_memory(data.path(), &c.id, &read, "Use imperial units.").unwrap_err();
+        assert!(matches!(stale, Error::Conflict(_)), "{stale:?}");
         let canon = folder.path().canonicalize().unwrap();
         assert_eq!(
             std::fs::read_to_string(canon.join("CLAUDE.md")).unwrap(),
@@ -1403,14 +1523,25 @@ mod tests {
             Some(folder_s),
         )
         .unwrap();
-        set_memory(data.path(), &x.id, "codex").unwrap();
+        // CLAUDE.md as read for the Claude chat never lands in the Codex chat's AGENTS.md.
+        let claude = get_memory(data.path(), &c.id).unwrap();
+        let other = set_memory(data.path(), &x.id, &claude, "codex").unwrap_err();
+        assert!(matches!(other, Error::Conflict(_)), "{other:?}");
+        assert!(!canon.join("AGENTS.md").exists());
+        set_memory(
+            data.path(),
+            &x.id,
+            &get_memory(data.path(), &x.id).unwrap(),
+            "codex",
+        )
+        .unwrap();
         assert!(canon.join("AGENTS.md").is_file());
-        assert!(set_memory(data.path(), &c.id, &"x".repeat(300 * 1024)).is_err());
+        assert!(set_memory(data.path(), &c.id, &claude, &"x".repeat(300 * 1024)).is_err());
         #[cfg(unix)]
         {
             std::fs::remove_file(canon.join("CLAUDE.md")).unwrap();
             std::os::unix::fs::symlink("/etc/hostname", canon.join("CLAUDE.md")).unwrap();
-            assert!(set_memory(data.path(), &c.id, "x").is_err());
+            assert!(set_memory(data.path(), &c.id, &claude, "x").is_err());
         }
     }
 
@@ -1515,14 +1646,48 @@ mod tests {
     }
 
     #[test]
+    fn a_new_chat_comes_with_its_settings_or_not_at_all() {
+        let data = tempfile::tempdir().unwrap();
+        let files = data.path().join("files");
+        let c = create_with(
+            data.path(),
+            &files,
+            ProviderKind::ClaudeCode,
+            None,
+            "",
+            None,
+            "high",
+            true,
+        )
+        .unwrap();
+        assert_eq!((c.effort.as_str(), c.mcp_off), ("high", true));
+        assert_eq!(get(data.path(), &c.id).unwrap(), c);
+        // An effort the CLI would refuse: no chat is left.
+        let bad = create_with(
+            data.path(),
+            &files,
+            ProviderKind::ClaudeCode,
+            None,
+            "",
+            None,
+            "--x",
+            false,
+        );
+        assert!(bad.is_err());
+        assert_eq!(list(data.path()).len(), 1);
+    }
+
+    #[test]
     fn finds_files_for_mentions() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         std::fs::create_dir_all(root.join("src/deep")).unwrap();
         std::fs::create_dir_all(root.join("node_modules/x")).unwrap();
+        std::fs::create_dir_all(root.join("Target/x")).unwrap();
         std::fs::write(root.join("App.tsx"), "").unwrap();
         std::fs::write(root.join("src/deep/app.rs"), "").unwrap();
         std::fs::write(root.join("node_modules/x/app.js"), "").unwrap();
+        std::fs::write(root.join("Target/x/app.o"), "").unwrap();
         let folder = root.to_str().unwrap();
         assert_eq!(
             find_files(folder, "APP").unwrap(),
@@ -1530,6 +1695,10 @@ mod tests {
             "shallow first, any case, skipped folders left out"
         );
         assert_eq!(find_files(folder, "").unwrap().len(), 2);
+        assert_eq!(
+            find_files(folder, "src\\deep").unwrap(),
+            ["src/deep/app.rs"]
+        );
         assert!(find_files("relative", "a").is_err());
         assert!(find_files(folder, &"a".repeat(201)).is_err());
     }
@@ -1540,6 +1709,18 @@ mod tests {
             skill_mentions("$tdd then $pdf, $tdd and $ $5 cost$x $a/b"),
             ["tdd", "pdf", "5"]
         );
-        assert_eq!(skill_mentions("$a $b $c $d $e $f").len(), 5);
+        // Every word is a candidate; which are Skills is known only against the installed ones.
+        assert_eq!(
+            skill_mentions("$10 $20 $30 $40 $50 $HOME $myskill").len(),
+            7
+        );
+        assert_eq!(
+            skill_mentions(r#"Use ($tdd), "$pdf" or '$docx'."#),
+            ["tdd", "pdf", "docx"]
+        );
+        assert_eq!(
+            skill_mentions("Run `echo $tdd` then\n```sh\nexport $pdf\n```\nand $docx"),
+            ["docx"]
+        );
     }
 }

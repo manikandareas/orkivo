@@ -4,6 +4,7 @@
 {"type":"emit_inbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"o-1","response":{"account":{"subscriptionType":"Claude Pro","apiProvider":"firstParty"},"claude_code_version":"2.1.332","current_permission_mode":"default","models":[],"commands":[]}}}}
 {"type":"expect_outbound","frame":{"type":"user","message":{"role":"user","content":"Start the dev server and the build"},"parent_tool_use_id":null}}
 {"type":"emit_inbound","frame":{"type":"system","subtype":"init","session_id":"s1","cwd":"/data/chat","mcp_servers":[]}}
+{"type": "emit_inbound", "frame": {"type": "user", "message": {"role": "user", "content": "Start the dev server and the build"}, "isReplay": true, "uuid": "echo-tasks-6", "session_id": "s1"}}
 {"type":"emit_inbound","frame":{"type":"assistant","parent_tool_use_id":null,"session_id":"s1","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"npm run dev","run_in_background":true}}]}}}
 {"type":"emit_inbound","frame":{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","run_id":"r1","task_type":"local_bash","description":"Run the dev server"}],"session_id":"s1"}}
 {"type":"emit_inbound","frame":{"type":"system","subtype":"task_started","task_id":"b1","tool_use_id":"tu1","description":"Run the dev server","is_backgrounded":true,"task_type":"local_bash","session_id":"s1"}}

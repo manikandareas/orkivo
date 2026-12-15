@@ -1,0 +1,457 @@
+{
+ "codex": "0.177.4",
+ "methods": {
+  "account/login/cancel": {
+   "kind": "request",
+   "params": [
+    "loginId"
+   ]
+  },
+  "account/login/completed": {
+   "kind": "notification",
+   "params": [
+    "error",
+    "loginId",
+    "onboardingEntrypoint",
+    "success"
+   ]
+  },
+  "account/login/start": {
+   "kind": "request",
+   "params": []
+  },
+  "account/rateLimits/read": {
+   "kind": "request",
+   "params": []
+  },
+  "account/read": {
+   "kind": "request",
+   "params": [
+    "refreshToken"
+   ]
+  },
+  "account/usage/read": {
+   "kind": "request",
+   "params": []
+  },
+  "applyPatchApproval": {
+   "kind": "serverRequest",
+   "params": [
+    "callId",
+    "conversationId",
+    "fileChanges",
+    "grantRoot",
+    "reason"
+   ]
+  },
+  "config/mcpServer/reload": {
+   "kind": "request",
+   "params": []
+  },
+  "config/read": {
+   "kind": "request",
+   "params": [
+    "cwd",
+    "includeLayers"
+   ]
+  },
+  "error": {
+   "kind": "notification",
+   "params": [
+    "error",
+    "threadId",
+    "turnId",
+    "willRetry"
+   ]
+  },
+  "execCommandApproval": {
+   "kind": "serverRequest",
+   "params": [
+    "approvalId",
+    "callId",
+    "command",
+    "conversationId",
+    "cwd",
+    "parsedCmd",
+    "reason"
+   ]
+  },
+  "initialize": {
+   "kind": "request",
+   "params": [
+    "capabilities",
+    "clientInfo"
+   ]
+  },
+  "initialized": {
+   "kind": "clientNotification",
+   "params": []
+  },
+  "item/agentMessage/delta": {
+   "kind": "notification",
+   "params": [
+    "delta",
+    "itemId",
+    "threadId",
+    "turnId"
+   ]
+  },
+  "item/commandExecution/outputDelta": {
+   "kind": "notification",
+   "params": [
+    "delta",
+    "itemId",
+    "threadId",
+    "turnId"
+   ]
+  },
+  "item/commandExecution/requestApproval": {
+   "kind": "serverRequest",
+   "params": [
+    "additionalPermissions",
+    "approvalId",
+    "availableDecisions",
+    "command",
+    "commandActions",
+    "cwd",
+    "environmentId",
+    "itemId",
+    "kind",
+    "networkApprovalContext",
+    "proposedExecpolicyAmendment",
+    "proposedNetworkPolicyAmendments",
+    "reason",
+    "startedAtMs",
+    "threadId",
+    "turnId"
+   ]
+  },
+  "item/completed": {
+   "kind": "notification",
+   "params": [
+    "completedAtMs",
+    "contentTokenCount",
+    "item",
+    "threadId",
+    "turnId"
+   ]
+  },
+  "item/fileChange/outputDelta": {
+   "kind": "notification",
+   "params": [
+    "delta",
+    "itemId",
+    "threadId",
+    "turnId"
+   ]
+  },
+  "item/fileChange/requestApproval": {
+   "kind": "serverRequest",
+   "params": [
+    "grantRoot",
+    "itemId",
+    "reason",
+    "startedAtMs",
+    "threadId",
+    "turnId"
+   ]
+  },
+  "item/permissions/requestApproval": {
+   "kind": "serverRequest",
+   "params": [
+    "cwd",
+    "environmentId",
+    "itemId",
+    "permissions",
+    "reason",
+    "startedAtMs",
+    "threadId",
+    "turnId"
+   ]
+  },
+  "item/plan/delta": {
+   "kind": "notification",
+   "params": [
+    "delta",
+    "itemId",
+    "threadId",
+    "turnId"
+   ]
+  },
+  "item/started": {
+   "kind": "notification",
+   "params": [
+    "item",
+    "startedAtMs",
+    "threadId",
+    "turnId"
+   ]
+  },
+  "item/tool/requestUserInput": {
+   "kind": "serverRequest",
+   "params": [
+    "autoResolutionMs",
+    "isBlocking",
+    "itemId",
+    "questions",
+    "threadId",
+    "turnId"
+   ]
+  },
+  "mcpServer/elicitation/request": {
+   "kind": "serverRequest",
+   "params": [
+    "environmentId",
+    "serverName",
+    "threadId",
+    "turnId"
+   ]
+  },
+  "mcpServerStatus/list": {
+   "kind": "request",
+   "params": [
+    "connectorId",
+    "cursor",
+    "detail",
+    "environmentId",
+    "limit",
+    "serverName",
+    "threadId"
+   ]
+  },
+  "model/list": {
+   "kind": "request",
+   "params": [
+    "cursor",
+    "includeHidden",
+    "limit",
+    "modelProvider"
+   ]
+  },
+  "process/outputDelta": {
+   "kind": "notification",
+   "params": [
+    "capReached",
+    "deltaBase64",
+    "processHandle",
+    "stream"
+   ]
+  },
+  "thread/backgroundTerminals/clean": {
+   "kind": "request",
+   "params": [
+    "threadId"
+   ]
+  },
+  "thread/backgroundTerminals/list": {
+   "kind": "request",
+   "params": [
+    "cursor",
+    "limit",
+    "threadId"
+   ]
+  },
+  "thread/backgroundTerminals/terminate": {
+   "kind": "request",
+   "params": [
+    "processId",
+    "threadId"
+   ]
+  },
+  "thread/compact/start": {
+   "kind": "request",
+   "params": [
+    "threadId"
+   ]
+  },
+  "thread/fork": {
+   "kind": "request",
+   "params": [
+    "approvalPolicy",
+    "approvalsReviewer",
+    "attachToSource",
+    "baseInstructions",
+    "beforeTurnId",
+    "config",
+    "cwd",
+    "deferGoalContinuation",
+    "developerInstructions",
+    "ephemeral",
+    "excludeTurns",
+    "experimentalDisablePredictionMcp",
+    "experimentalPredictionMode",
+    "lastTurnId",
+    "model",
+    "modelProvider",
+    "path",
+    "permissions",
+    "runtimeWorkspaceRoots",
+    "sandbox",
+    "serviceTier",
+    "threadId",
+    "threadSource",
+    "useSearchMcp"
+   ]
+  },
+  "thread/name/set": {
+   "kind": "request",
+   "params": [
+    "name",
+    "threadId"
+   ]
+  },
+  "thread/resume": {
+   "kind": "request",
+   "params": [
+    "approvalPolicy",
+    "approvalsReviewer",
+    "baseInstructions",
+    "config",
+    "cwd",
+    "developerInstructions",
+    "excludeTurns",
+    "history",
+    "initialTurnsPage",
+    "model",
+    "modelProvider",
+    "path",
+    "permissions",
+    "personality",
+    "runtimeWorkspaceRoots",
+    "sandbox",
+    "serviceTier",
+    "threadId",
+    "useSearchMcp"
+   ]
+  },
+  "thread/revert": {
+   "kind": "request",
+   "params": [
+    "beforeTurnId",
+    "threadId"
+   ]
+  },
+  "thread/start": {
+   "kind": "request",
+   "params": [
+    "allowProviderModelFallback",
+    "approvalPolicy",
+    "approvalsReviewer",
+    "baseInstructions",
+    "config",
+    "cwd",
+    "daybreakEnabled",
+    "daybreakProgramPropagationEnrolled",
+    "developerInstructions",
+    "dynamicTools",
+    "environments",
+    "ephemeral",
+    "experimentalRawEvents",
+    "historyMode",
+    "mockExperimentalField",
+    "model",
+    "modelProvider",
+    "multiAgentMode",
+    "permissions",
+    "personality",
+    "projectId",
+    "runtimeWorkspaceRoots",
+    "sandbox",
+    "selectedCapabilityRoots",
+    "serviceName",
+    "serviceTier",
+    "sessionStartSource",
+    "threadSource",
+    "useSearchMcp"
+   ]
+  },
+  "thread/tokenUsage/updated": {
+   "kind": "notification",
+   "params": [
+    "threadId",
+    "tokenUsage",
+    "turnId"
+   ]
+  },
+  "thread/unsubscribe": {
+   "kind": "request",
+   "params": [
+    "threadId"
+   ]
+  },
+  "turn/completed": {
+   "kind": "notification",
+   "params": [
+    "threadId",
+    "turn"
+   ]
+  },
+  "turn/diff/updated": {
+   "kind": "notification",
+   "params": [
+    "diff",
+    "threadId",
+    "turnId"
+   ]
+  },
+  "turn/interrupt": {
+   "kind": "request",
+   "params": [
+    "threadId",
+    "turnId"
+   ]
+  },
+  "turn/start": {
+   "kind": "request",
+   "params": [
+    "additionalContext",
+    "approvalPolicy",
+    "approvalsReviewer",
+    "clientUserMessageId",
+    "collaborationMode",
+    "cwd",
+    "cyberAccessProgram",
+    "disabledPluginIds",
+    "effort",
+    "environments",
+    "input",
+    "model",
+    "multiAgentMode",
+    "outputSchema",
+    "parentTurnId",
+    "permissions",
+    "personality",
+    "responsesapiClientMetadata",
+    "responsesapiClientMetadataPatch",
+    "rootTurnId",
+    "runtimeWorkspaceRoots",
+    "sandboxPolicy",
+    "serviceTier",
+    "serviceTierForTurn",
+    "summary",
+    "threadId",
+    "toolOutput",
+    "turnTrigger"
+   ]
+  },
+  "turn/started": {
+   "kind": "notification",
+   "params": [
+    "threadId",
+    "turn"
+   ]
+  },
+  "turn/steer": {
+   "kind": "request",
+   "params": [
+    "additionalContext",
+    "clientUserMessageId",
+    "expectedTurnId",
+    "input",
+    "responsesapiClientMetadata",
+    "responsesapiClientMetadataPatch",
+    "threadId"
+   ]
+  }
+ }
+}

@@ -5,9 +5,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { ConfirmDialog, type ConfirmRequest } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { api, errorMessage, PROVIDERS, type Account, type DbhubOutcome, type DbhubTarget, type McpAccount, type McpSpec, type ProviderKind } from "@/ipc";
+import { api, errorMessage, loginKey, PROVIDERS, type Account, type DbhubOutcome, type DbhubTarget, type McpAccount, type McpSpec, type ProviderKind } from "@/ipc";
 
-const key = (t: DbhubTarget) => `${t.provider}/${t.accountId ?? ""}`;
 type Pair = [string, string];
 
 /** Name/value rows; values are hidden like passwords since they often hold tokens. */
@@ -66,7 +65,7 @@ export function Mcp() {
     { provider, accountId: null },
     ...accounts.filter((a) => a.providerKind === provider).map((a) => ({ provider, accountId: a.id })),
   ];
-  const chosen = targets.filter((t) => picked.includes(key(t)));
+  const chosen = targets.filter((t) => picked.includes(loginKey(t)));
   const filled = (rows: Pair[]) => rows.filter(([k, v]) => k.trim() || v).map(([k, v]): Pair => [k.trim(), v]);
   const spec: McpSpec = type === "http"
     ? { type, url: url.trim(), headers: filled(headers) }
@@ -137,7 +136,7 @@ export function Mcp() {
           {installed === null ? <p className="text-sm text-muted-foreground">Loading…</p> : (
             <ul aria-label="Accounts" className="grid grid-cols-[minmax(0,1fr)] gap-3">
               {installed.map((acc) => (
-                <li key={key(acc.target)}>
+                <li key={loginKey(acc.target)}>
                   <section aria-label={label(acc.target)} className="grid grid-cols-[minmax(0,1fr)] gap-1 text-sm">
                     <h3 className="font-medium">{label(acc.target)}</h3>
                     {acc.error ? <p className="text-xs text-muted-foreground">Not read: {acc.error}</p>
@@ -187,9 +186,9 @@ export function Mcp() {
             <fieldset className="grid gap-1 text-sm">
               <legend className="mb-1">Accounts</legend>
               {targets.map((t) => (
-                <label key={key(t)} className="flex items-center gap-2">
-                  <input type="checkbox" checked={picked.includes(key(t))}
-                    onChange={(e) => edit(setPicked)(e.target.checked ? [...picked, key(t)] : picked.filter((k) => k !== key(t)))} />
+                <label key={loginKey(t)} className="flex items-center gap-2">
+                  <input type="checkbox" checked={picked.includes(loginKey(t))}
+                    onChange={(e) => edit(setPicked)(e.target.checked ? [...picked, loginKey(t)] : picked.filter((k) => k !== loginKey(t)))} />
                   {label(t)}
                 </label>
               ))}
@@ -239,7 +238,7 @@ export function Mcp() {
           {outcomes && (
             <ul aria-label="Results" className="mt-2 grid gap-1 text-sm">
               {outcomes.map((o) => (
-                <li key={key(o.target)} className={o.ok ? "text-success" : "text-destructive"}>{label(o.target)}: {o.ok ? "installed" : o.message}</li>
+                <li key={loginKey(o.target)} className={o.ok ? "text-success" : "text-destructive"}>{label(o.target)}: {o.ok ? "installed" : o.message}</li>
               ))}
             </ul>
           )}
