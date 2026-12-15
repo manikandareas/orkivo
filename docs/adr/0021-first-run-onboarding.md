@@ -1,6 +1,6 @@
 # ADR 0021: First-run onboarding, in-app install and sign-in
 
-Status: Accepted by the human (2026-12-09); native validation pending · Date: 2026-12-09 · Amends [ADR 0003](0003-provider-detection.md)
+Status: Accepted by the human (2026-12-09); native validation pending · Date: 2026-12-09 · Amends [ADR 0003](0003-provider-detection.md) · Amended by [ADR 0024](0024-provider-engine.md) (Codex sign-in through `account/login/start`)
 
 ## Context
 A new user who is not a developer had to find Settings → Accounts, confirm an executable and type a folder path before the first session. A packaged app opened from the Dock gets a minimal `PATH`, so a Claude Code or Codex already installed in `~/.local/bin` or `/opt/homebrew/bin` showed as "Not found". A user without either CLI had no way forward inside Orkivo.

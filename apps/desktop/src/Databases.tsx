@@ -5,9 +5,8 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { ConfirmDialog, type ConfirmRequest } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { api, errorMessage, PROVIDERS, type Account, type DbhubConnection, type DbhubOutcome, type DbhubShared, type DbhubTarget } from "@/ipc";
+import { api, errorMessage, loginKey, PROVIDERS, type Account, type DbhubConnection, type DbhubOutcome, type DbhubShared, type DbhubTarget } from "@/ipc";
 
-const key = (t: DbhubTarget) => `${t.provider}/${t.accountId ?? ""}`;
 
 /** Database connections through DBHub (an MCP server) for chosen provider accounts; always read-only (ADR 0019). */
 export function Databases() {
@@ -40,8 +39,8 @@ export function Databases() {
       label: `${PROVIDERS.find((p) => p.kind === a.providerKind)?.label ?? a.providerKind} · ${a.name}`,
     })),
   ];
-  const label = (t: DbhubTarget) => targets.find((x) => key(x.target) === key(t))?.label ?? key(t);
-  const chosen = targets.filter((t) => picked.includes(key(t.target))).map((t) => t.target);
+  const label = (t: DbhubTarget) => targets.find((x) => loginKey(x.target) === loginKey(t))?.label ?? loginKey(t);
+  const chosen = targets.filter((t) => picked.includes(loginKey(t.target))).map((t) => t.target);
   // Any edit invalidates a shown preview, so what was reviewed is what runs.
   const edit = <T,>(set: (v: T) => void) => (v: T) => { set(v); setPreview(null); setOutcomes(null); };
 
@@ -74,7 +73,7 @@ export function Databases() {
       setBusy(false);
     }
   };
-  const pick = (keys: string[]) => targets.filter((t) => keys.includes(key(t.target))).map((t) => t.target);
+  const pick = (keys: string[]) => targets.filter((t) => keys.includes(loginKey(t.target))).map((t) => t.target);
   const reviewTargets = async () => {
     if (!editing) return;
     setError("");
@@ -172,9 +171,9 @@ export function Databases() {
             <fieldset className="grid gap-1 text-sm">
               <legend className="mb-1">Accounts</legend>
               {targets.map(({ target, label: text }) => (
-                <label key={key(target)} className="flex items-center gap-2">
-                  <input type="checkbox" checked={picked.includes(key(target))}
-                    onChange={(e) => edit(setPicked)(e.target.checked ? [...picked, key(target)] : picked.filter((k) => k !== key(target)))} />
+                <label key={loginKey(target)} className="flex items-center gap-2">
+                  <input type="checkbox" checked={picked.includes(loginKey(target))}
+                    onChange={(e) => edit(setPicked)(e.target.checked ? [...picked, loginKey(target)] : picked.filter((k) => k !== loginKey(target)))} />
                   {text}
                 </label>
               ))}
@@ -197,7 +196,7 @@ export function Databases() {
           {outcomes && (
             <ul aria-label="Results" className="mt-2 grid gap-1 text-sm">
               {outcomes.map((o) => (
-                <li key={key(o.target)} className={o.ok ? "text-success" : "text-destructive"}>
+                <li key={loginKey(o.target)} className={o.ok ? "text-success" : "text-destructive"}>
                   {label(o.target)}: {o.ok ? "done" : o.message}
                 </li>
               ))}
@@ -243,16 +242,16 @@ export function Databases() {
                       <Badge variant="outline">read-only</Badge>
                       <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{c.targets.map(label).join(", ")}</span>
                       <Button variant="ghost" size="icon" aria-label={`Edit accounts of ${c.name}`} title="Edit accounts" disabled={busy}
-                        onClick={() => setEditing(editing?.name === c.name ? null : { name: c.name, keys: c.targets.map(key), before: c.targets.map(key) })}><Pencil aria-hidden /></Button>
+                        onClick={() => setEditing(editing?.name === c.name ? null : { name: c.name, keys: c.targets.map(loginKey), before: c.targets.map(loginKey) })}><Pencil aria-hidden /></Button>
                       <Button variant="ghost" size="icon" aria-label={`Remove ${c.name}`} title="Remove" disabled={busy} onClick={() => askRemove(c)}><Trash2 aria-hidden /></Button>
                     </div>
                     {editing?.name === c.name && (
                       <fieldset aria-label={`Accounts of ${c.name}`} className="mt-2 grid gap-1 border p-3">
                         <legend className="px-1 text-xs text-muted-foreground">Accounts that can use {c.name}</legend>
                         {targets.map(({ target, label: text }) => (
-                          <label key={key(target)} className="flex items-center gap-2">
-                            <input type="checkbox" checked={editing.keys.includes(key(target))}
-                              onChange={(e) => setEditing({ ...editing, preview: undefined, keys: e.target.checked ? [...editing.keys, key(target)] : editing.keys.filter((k) => k !== key(target)) })} />
+                          <label key={loginKey(target)} className="flex items-center gap-2">
+                            <input type="checkbox" checked={editing.keys.includes(loginKey(target))}
+                              onChange={(e) => setEditing({ ...editing, preview: undefined, keys: e.target.checked ? [...editing.keys, loginKey(target)] : editing.keys.filter((k) => k !== loginKey(target)) })} />
                             {text}
                           </label>
                         ))}

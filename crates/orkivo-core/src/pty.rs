@@ -29,11 +29,12 @@ pub fn size(rows: u16, cols: u16) -> Result<PtySize> {
 }
 
 /// Spawns `argv` (argument array, never a shell string) in `cwd` with extra `env`.
-/// The child inherits the app environment so provider CLIs find HOME/PATH and their own login.
+/// The child inherits the app environment, minus `remove`, so provider CLIs find HOME/PATH.
 pub fn spawn(
     argv: &[String],
     cwd: &Path,
     env: &[(&str, &str)],
+    remove: &[&str],
     rows: u16,
     cols: u16,
 ) -> Result<Pty> {
@@ -49,6 +50,9 @@ pub fn spawn(
     let mut cmd = CommandBuilder::new(plain_path(prog));
     cmd.args(args);
     cmd.cwd(cwd.to_str().map_or(cwd, |d| Path::new(plain_path(d))));
+    for k in remove {
+        cmd.env_remove(k);
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -136,7 +140,7 @@ mod tests {
 
     /// Runs `argv` on a PTY, types `input` and collects output until `needle` or a timeout.
     fn output_until(argv: &[String], cwd: &Path, input: &[u8], needle: &str) -> String {
-        let mut pty = spawn(argv, cwd, &[], 24, 200).unwrap();
+        let mut pty = spawn(argv, cwd, &[], &[], 24, 200).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let mut reader = pty.reader;
         std::thread::spawn(move || {

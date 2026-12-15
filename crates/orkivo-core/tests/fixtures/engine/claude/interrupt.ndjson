@@ -1,0 +1,11 @@
+{"type": "transcript_start", "provider": "claudeCode", "protocol": "claude.stream-json+control", "version": "2.1.332", "scenario": "interrupt", "note": "Hand-written from frames seen with Claude Code 2.1.332 on 2026-12-14; ids and paths replaced."}
+{"type":"expect_outbound","frame":{"type":"control_request","request_id":"o-1","request":{"subtype":"initialize","hooks":{}}}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"hook_started","hook_name":"SessionStart:startup"}}
+{"type":"emit_inbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"o-1","response":{"account":{"subscriptionType":"Claude Pro","apiProvider":"firstParty"},"claude_code_version":"2.1.332","current_permission_mode":"default","models":[],"commands":[]}}}}
+{"type":"expect_outbound","frame":{"type":"user","message":{"role":"user","content":"Run sleep 300"},"parent_tool_use_id":null}}
+{"type":"emit_inbound","frame":{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Waiting"}},"session_id":"s1","parent_tool_use_id":null}}
+{"type":"expect_outbound","frame":{"type":"control_request","request_id":"o-2","request":{"subtype":"interrupt"}}}
+{"type":"emit_inbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"o-2","response":{"still_queued":[]}}}}
+{"type":"emit_inbound","frame":{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"s1"}}
+{"type":"expect_outbound","frame":{"type":"user","message":{"role":"user","content":"Again"},"parent_tool_use_id":null}}
+{"type":"emit_inbound","frame":{"type":"result","subtype":"success","is_error":false,"result":"Done.","session_id":"s1"}}

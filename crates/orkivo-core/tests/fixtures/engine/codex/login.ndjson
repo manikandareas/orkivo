@@ -1,0 +1,16 @@
+{"type": "transcript_start", "provider": "codex", "protocol": "codex.app-server", "version": "0.177.4", "scenario": "login", "note": "Hand-written from the codex-cli 0.177.4 schema (account/login/start, account/login/completed, account/login/cancel, account/read); ids replaced."}
+{"type": "expect_outbound", "frame": {"id": 1, "method": "account/read", "params": {}}}
+{"type": "emit_inbound", "frame": {"id": 1, "result": {"account": null, "requiresOpenaiAuth": true}}}
+{"type": "expect_outbound", "frame": {"id": 2, "method": "account/login/start", "params": {"type": "chatgpt"}}}
+{"type": "emit_inbound", "frame": {"id": 2, "result": {"type": "chatgpt", "authUrl": "https://auth.openai.com/oauth/authorize?state=s1", "loginId": "l1"}}}
+{"type": "emit_inbound", "frame": {"method": "account/login/completed", "params": {"loginId": "other", "success": false, "error": "not this one"}}}
+{"type": "emit_inbound", "frame": {"method": "account/login/completed", "params": {"loginId": "l1", "success": true, "error": null}}}
+{"type": "expect_outbound", "frame": {"id": 3, "method": "account/read", "params": {}}}
+{"type": "emit_inbound", "frame": {"id": 3, "result": {"account": {"type": "chatgpt", "email": "user@example.com", "planType": "plus"}, "requiresOpenaiAuth": true}}}
+{"type": "expect_outbound", "frame": {"id": 4, "method": "account/login/start", "params": {"type": "chatgpt"}}}
+{"type": "emit_inbound", "frame": {"id": 4, "result": {"type": "chatgpt", "authUrl": "https://auth.openai.com/oauth/authorize?state=s2", "loginId": "l2"}}}
+{"type": "emit_inbound", "frame": {"method": "account/login/completed", "params": {"loginId": "l2", "success": false, "error": "Login was denied."}}}
+{"type": "expect_outbound", "frame": {"id": 5, "method": "account/login/start", "params": {"type": "chatgpt"}}}
+{"type": "emit_inbound", "frame": {"id": 5, "result": {"type": "chatgpt", "authUrl": "https://auth.openai.com/oauth/authorize?state=s3", "loginId": "l3"}}}
+{"type": "expect_outbound", "frame": {"id": 6, "method": "account/login/cancel", "params": {"loginId": "l3"}}}
+{"type": "emit_inbound", "frame": {"id": 6, "result": {"status": "canceled"}}}

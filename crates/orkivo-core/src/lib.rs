@@ -3,9 +3,9 @@
 //! No Tauri dependency.
 pub mod accounts;
 pub mod archive_preview;
-pub mod chat_permission;
 pub mod cli_chat;
 pub mod dbhub;
+pub mod engine;
 pub mod host;
 pub mod inventory;
 pub mod mcp_servers;
@@ -33,6 +33,21 @@ pub fn no_window(cmd: &mut std::process::Command) -> &mut std::process::Command 
     cmd
 }
 
+static DATA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Orkivo's data folder, set once at app start (see `work_dir`).
+pub fn set_data_dir(dir: std::path::PathBuf) {
+    let _ = DATA_DIR.set(dir);
+}
+
+/// The folder the CLIs Orkivo starts outside any chat or workspace run in (app-servers, sign-in
+/// terminals, PATH lookups): Orkivo's data folder, which only this user can write. Never `/tmp`,
+/// where another user could leave a `.claude` or `.codex` folder the CLI would read as project
+/// settings. The temp folder is left only where no app set one (tests).
+pub(crate) fn work_dir() -> std::path::PathBuf {
+    DATA_DIR.get().cloned().unwrap_or_else(std::env::temp_dir)
+}
+
 /// `\\?\C:\x` as `C:\x`; any other path is unchanged. Windows canonical paths carry that prefix,
 /// and cmd.exe refuses it: as the current folder it silently works in `C:\Windows` instead, and a
 /// `.cmd` CLI named that way is not found.
@@ -58,6 +73,8 @@ pub enum Error {
     /// The OS credential store is missing or refused access. There is no plaintext fallback.
     CredentialStore(String),
     Busy,
+    /// The installed CLI is older than Orkivo supports (ADR 0024).
+    Unsupported(String),
 }
 
 impl Error {
@@ -74,6 +91,7 @@ impl Error {
             Error::Io(_) => "IO",
             Error::CredentialStore(_) => "CREDENTIAL_STORE_UNAVAILABLE",
             Error::Busy => "BUSY",
+            Error::Unsupported(_) => "UNSUPPORTED",
         }
     }
 }
@@ -86,7 +104,8 @@ impl fmt::Display for Error {
             | Error::ExecutableUntrusted(m)
             | Error::Storage(m)
             | Error::Io(m)
-            | Error::CredentialStore(m) => f.write_str(m),
+            | Error::CredentialStore(m)
+            | Error::Unsupported(m) => f.write_str(m),
             Error::Busy => f.write_str("something is still running; wait for it or stop it"),
             Error::NotFound => f.write_str("not found"),
             Error::ExecutableChanged => {

@@ -1,6 +1,6 @@
 # ADR 0020: Chats through the provider CLIs
 
-Status: Accepted · Date: 2026-12-07 · Supersedes [ADR 0007](0007-structured-chat-anthropic-api.md)
+Status: Accepted · Date: 2026-12-07 · Supersedes [ADR 0007](0007-structured-chat-anthropic-api.md) · Amended by [ADR 0024](0024-provider-engine.md) (engine, approvals, background tasks)
 
 ## Context
 Users who are not developers want a plain chat window, like the Claude or ChatGPT desktop apps, using the Claude Code or Codex accounts they already signed in to. The earlier chat (ADR 0007) called the Anthropic Messages API with a paid API key, was Claude-only and was hidden from the UI.

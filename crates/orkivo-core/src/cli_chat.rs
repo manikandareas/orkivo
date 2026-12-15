@@ -1,13 +1,11 @@
-//! Chats for non-developers through the provider CLI's documented non-interactive
-//! mode (`claude -p --output-format stream-json`, `codex exec --json`), with the chosen account's
-//! login and the conversation continued by the provider's own session id (ADR 0020). Codex runs once
-//! per message; a Claude process stays up between messages (`Process`) so its MCP servers do too.
-//!
-//! Claude runs with `--permission-mode acceptEdits` and Bash disabled: it can read and edit files
-//! in the chat folder, search the web and use the account's MCP servers, but not run commands.
-//! Codex runs with `--sandbox workspace-write`. Each chat is a JSON file in Orkivo's data folder.
+//! Chats for non-developers through the provider CLIs, with the chosen account's login and the
+//! conversation continued by the provider's own session or thread id (ADR 0020, ADR 0024).
+//! Both run in the provider engine (docs/provider-engine.md): Claude in `engine::claude` (one
+//! process per chat on its control protocol), Codex in `engine::codex` (`codex app-server`), with
+//! the chat's runtime mode. Each chat is a JSON file in Orkivo's data folder.
 
-use crate::chat_permission;
+use crate::engine::{McpServer, RuntimeMode, TaskInfo, check_task_id};
+use crate::engine::{claude, codex};
 use crate::inventory::cli_command;
 use crate::plain_path;
 use crate::provider::ProviderKind;
@@ -17,28 +15,28 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use std::sync::Mutex;
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::{JoinHandle, JoinSet};
 pub use tokio_util::sync::CancellationToken;
 
-static HELPER: OnceLock<String> = OnceLock::new();
-static PENDING: std::sync::LazyLock<
-    Mutex<HashMap<String, oneshot::Sender<chat_permission::Reply>>>,
-> = std::sync::LazyLock::new(Default::default);
+/// The user's answer to a request: `None` denies; `Some(answers)` allows, where `answers` (an
+/// object of question → answer, or null) is added to the input of a question tool.
+pub type Reply = Option<Value>;
+
+/// A message for the running reply, and where to say whether the AI got it.
+pub(crate) type Steer = (String, oneshot::Sender<Result<()>>);
+pub(crate) type SteerRx = mpsc::Receiver<Steer>;
+
+/// Replies running now, by chat id: where a message sent meanwhile goes (`steer`).
+static STEERS: std::sync::LazyLock<Mutex<HashMap<String, mpsc::Sender<Steer>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Requests waiting for the user's answer in a chat, by request id.
+pub(crate) static PENDING: std::sync::LazyLock<Mutex<HashMap<String, oneshot::Sender<Reply>>>> =
+    std::sync::LazyLock::new(Default::default);
 
 pub const MAX_PROMPT: usize = 100 * 1024;
-const MAX_LINE: usize = 4 * 1024 * 1024;
-const MAX_REPLY: usize = 2 * 1024 * 1024;
-const MAX_STEPS: usize = 200;
-const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const TITLE_CHARS: usize = 60;
-/// How long a Claude process waits for the chat's next message, and how many may wait at once.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-const MAX_IDLE: usize = 3;
 const MAX_ATTACHMENTS: usize = 10;
 const MAX_ATTACHMENT: u64 = 25 * 1024 * 1024;
 
@@ -105,9 +103,23 @@ pub struct Chat {
     pub title: String,
     /// Provider session (Claude) or thread (Codex) id, set after the first reply.
     pub session: Option<String>,
+    /// Claude only: the next process resumes `session` up to this message and forks it (after a
+    /// revert or in a fork); cleared once Claude reports the new session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_at: Option<String>,
     /// Claude only: skip the account's MCP servers, which delay a new process's first reply.
     #[serde(default)]
     pub mcp_off: bool,
+    /// How much the agent may do without asking (ADR 0024); Codex chats follow it.
+    #[serde(default)]
+    pub runtime_mode: RuntimeMode,
+    /// Reasoning effort for later replies, as the model lists it ("" = the model's default).
+    #[serde(default)]
+    pub effort: String,
+    /// The AI plans and changes nothing until this is turned off (Claude also when it is
+    /// allowed to carry the plan out).
+    #[serde(default)]
+    pub plan: bool,
     /// Milliseconds since the Unix epoch.
     pub updated_at: u64,
     pub messages: Vec<Message>,
@@ -130,6 +142,31 @@ pub struct Message {
     /// Claude only: where the time before the first answer went.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<Wait>,
+    /// Tokens the reply used, where the provider reports them (Codex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
+    /// Where the provider can revert or fork to: a Codex turn id (on replies), or a Claude
+    /// message uuid (the reply's last assistant message, or the user message).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    /// The user stopped this reply (Stop): it ended early, but nothing failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+}
+
+/// Step kind of the marker a compaction leaves in the chat.
+pub const COMPACT_STEP: &str = "compact";
+
+/// Tokens one reply used, summed over the model calls it made.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsage {
+    pub input: u64,
+    /// Part of `input` read from the provider's cache.
+    pub cached_input: u64,
+    pub output: u64,
+    /// Part of `output` spent on reasoning.
+    pub reasoning: u64,
 }
 
 /// The wait before a reply's first output.
@@ -170,6 +207,11 @@ pub enum ChatEvent {
         step: Step,
     },
     /// The AI wants to do something that needs the user's OK; answer with `answer_permission`.
+    /// A message the user sent while the reply ran now goes to the AI: the reply so far ends
+    /// here, the message follows it, and a new reply starts.
+    Steer {
+        text: String,
+    },
     Permission {
         id: String,
         tool: String,
@@ -179,25 +221,6 @@ pub enum ChatEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         questions: Option<Value>,
     },
-}
-
-/// What one line of CLI output means.
-#[derive(Debug, PartialEq)]
-enum Parsed {
-    Session(String),
-    /// Claude Code is ready; the MCP servers that are not connected.
-    Ready(Vec<String>),
-    /// A request to the API failed and is tried again.
-    Retry(String),
-    Text(String),
-    /// A new text block starts (e.g. after a tool call); separates it from the text before.
-    Break,
-    Step(Step),
-    /// Final reply text when no text was streamed.
-    Final(String),
-    Failed(String),
-    /// A plan limit Claude reported (`rate_limit_event`), for the Overview usage.
-    Limit(crate::usage::UsageLimit),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -216,14 +239,19 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// Only the form Orkivo creates (lowercase, hyphenated): on case-insensitive disks (macOS,
+/// Windows) another spelling would name the same file under another key of the running chats.
 fn check_id(id: &str) -> Result<&str> {
     uuid::Uuid::parse_str(id)
+        .ok()
+        .filter(|u| u.hyphenated().to_string() == id)
         .map(|_| id)
-        .map_err(|_| Error::InvalidInput("invalid chat id".into()))
+        .ok_or_else(|| Error::InvalidInput("invalid chat id".into()))
 }
 
 /// A model alias or id the CLI gets as one argument.
-fn check_model(model: &str) -> Result<&str> {
+/// A model id as later passed to the CLI (`--model`, `model`): also what a listed model must be.
+pub(crate) fn check_model(model: &str) -> Result<&str> {
     let ok = model.len() <= 100
         && model
             .chars()
@@ -239,13 +267,15 @@ fn chat_path(dir: &Path, id: &str) -> PathBuf {
 
 pub fn save(dir: &Path, chat: &Chat) -> Result<()> {
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!("{}.json.tmp", chat.id));
-    std::fs::write(
-        &tmp,
-        serde_json::to_vec(chat).map_err(|e| Error::Io(e.to_string()))?,
-    )?;
-    std::fs::rename(tmp, chat_path(dir, &chat.id))?;
-    Ok(())
+    // Its own temporary file per save: two saves of one chat never write into the same file.
+    let tmp = dir.join(format!("{}.{}.tmp", chat.id, uuid::Uuid::new_v4()));
+    let bytes = serde_json::to_vec(chat).map_err(|e| Error::Io(e.to_string()))?;
+    let saved =
+        std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, chat_path(dir, &chat.id)));
+    if saved.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(saved?)
 }
 
 pub fn get(dir: &Path, id: &str) -> Result<Chat> {
@@ -283,7 +313,7 @@ pub fn delete(dir: &Path, id: &str) -> Result<()> {
 
 /// New chat. `folder` None makes a private empty folder under `files_dir`.
 /// The folder's instructions file every chat there reads: `CLAUDE.md` or `AGENTS.md` (Codex).
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectMemory {
     pub file: String,
@@ -309,27 +339,41 @@ fn memory_path(chat: &Chat) -> Result<PathBuf> {
 
 pub fn get_memory(dir: &Path, id: &str) -> Result<ProjectMemory> {
     let path = memory_path(&get(dir, id)?)?;
-    let content = match std::fs::metadata(&path) {
-        Ok(m) if m.len() > MAX_MEMORY => {
-            return Err(Error::InvalidInput(
-                "The file is larger than 256 KB.".into(),
-            ));
-        }
-        Ok(_) => std::fs::read_to_string(&path)?,
-        Err(_) => String::new(),
-    };
     Ok(ProjectMemory {
+        content: read_memory(&path)?,
         file: path.to_string_lossy().into_owned(),
-        content,
     })
 }
 
-/// Writes the instructions file (created if missing); other files are untouched.
-pub fn set_memory(dir: &Path, id: &str, content: &str) -> Result<ProjectMemory> {
+fn read_memory(path: &Path) -> Result<String> {
+    match std::fs::metadata(path) {
+        Ok(m) if m.len() > MAX_MEMORY => Err(Error::InvalidInput(
+            "The file is larger than 256 KB.".into(),
+        )),
+        Ok(_) => Ok(std::fs::read_to_string(path)?),
+        Err(_) => Ok(String::new()),
+    }
+}
+
+/// Writes the instructions file (created if missing); other files are untouched. `read` is what
+/// the editor showed: the write is refused when the chat's file is another one now (its provider
+/// changed) or someone changed it since, so neither is overwritten with text meant for the other.
+pub fn set_memory(
+    dir: &Path,
+    id: &str,
+    read: &ProjectMemory,
+    content: &str,
+) -> Result<ProjectMemory> {
     if content.len() as u64 > MAX_MEMORY {
         return Err(Error::InvalidInput("Keep it under 256 KB.".into()));
     }
     let path = memory_path(&get(dir, id)?)?;
+    if path.to_string_lossy() != read.file || read_memory(&path)? != read.content {
+        return Err(Error::Conflict(
+            "The project memory changed since you opened it. Open it again to see the new text."
+                .into(),
+        ));
+    }
     std::fs::write(&path, content)?;
     Ok(ProjectMemory {
         file: path.to_string_lossy().into_owned(),
@@ -341,6 +385,35 @@ pub fn set_memory(dir: &Path, id: &str, content: &str) -> Result<ProjectMemory> 
 pub fn set_model(dir: &Path, id: &str, model: &str) -> Result<Chat> {
     let mut chat = get(dir, id)?;
     chat.model = check_model(model.trim())?.to_owned();
+    // Each model lists its own effort levels.
+    chat.effort.clear();
+    save(dir, &chat)?;
+    Ok(chat)
+}
+
+/// Reasoning effort for later replies ("" = the model's default), one of the levels the model
+/// lists; the CLI refuses any other.
+pub fn set_effort(dir: &Path, id: &str, effort: &str) -> Result<Chat> {
+    let effort = effort.trim();
+    // One CLI argument (`--effort <level>`): never something that reads as a flag.
+    let ok = effort.len() <= 32
+        && !effort.starts_with('-')
+        && effort
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c));
+    if !ok {
+        return Err(Error::InvalidInput("invalid effort level".into()));
+    }
+    let mut chat = get(dir, id)?;
+    chat.effort = effort.to_owned();
+    save(dir, &chat)?;
+    Ok(chat)
+}
+
+/// Whether the AI only plans (changes nothing) in later replies.
+pub fn set_plan(dir: &Path, id: &str, plan: bool) -> Result<Chat> {
+    let mut chat = get(dir, id)?;
+    chat.plan = plan;
     save(dir, &chat)?;
     Ok(chat)
 }
@@ -349,6 +422,20 @@ pub fn set_model(dir: &Path, id: &str, model: &str) -> Result<Chat> {
 pub fn set_mcp_off(dir: &Path, id: &str, off: bool) -> Result<Chat> {
     let mut chat = get(dir, id)?;
     chat.mcp_off = off;
+    save(dir, &chat)?;
+    Ok(chat)
+}
+
+/// How much later replies may do without asking. Full access (no sandbox, no questions) needs
+/// `confirm`, which the app sends only after the user confirmed it for this chat.
+pub fn set_runtime_mode(dir: &Path, id: &str, mode: RuntimeMode, confirm: bool) -> Result<Chat> {
+    if mode == RuntimeMode::FullAccess && !confirm {
+        return Err(Error::InvalidInput(
+            "Confirm full access for this chat first.".into(),
+        ));
+    }
+    let mut chat = get(dir, id)?;
+    chat.runtime_mode = mode;
     save(dir, &chat)?;
     Ok(chat)
 }
@@ -367,15 +454,29 @@ pub fn set_target(
         if chat.provider != provider {
             chat.model.clear();
         }
+        chat.effort.clear();
         chat.provider = provider;
         chat.account_id = account_id;
         chat.session = None;
+        chat.resume_at = None;
         save(dir, &chat)?;
     }
     Ok(chat)
 }
 
 const MAX_RECAP: usize = 24 * 1024;
+
+/// What a provider starting a new conversation for the chat is told about it: the messages
+/// before the one it now answers (the last, when it is the user's). Each engine puts it where
+/// it reaches the model without changing the message: Claude's system prompt (a `/skill` must
+/// stay at the start of the message), the start of the input for Codex.
+pub(crate) fn recap_for_new_session(chat: &Chat) -> Option<String> {
+    let earlier = match chat.messages.last() {
+        Some(m) if m.role == "user" => &chat.messages[..chat.messages.len() - 1],
+        _ => &chat.messages[..],
+    };
+    recap(earlier)
+}
 
 /// The latest messages as plain text (at most `MAX_RECAP`), for a chat that lost its session.
 fn recap(messages: &[Message]) -> Option<String> {
@@ -415,6 +516,36 @@ fn fix_folder(chat: &mut Chat) {
     }
 }
 
+/// `create`, then its effort and MCP setting: with all of them or not at all, so a setting that
+/// fails (an effort the CLI would refuse) leaves no empty chat behind.
+#[allow(clippy::too_many_arguments)] // a new chat's settings; grouping them adds nothing.
+pub fn create_with(
+    dir: &Path,
+    files_dir: &Path,
+    provider: ProviderKind,
+    account_id: Option<String>,
+    model: &str,
+    folder: Option<&str>,
+    effort: &str,
+    mcp_off: bool,
+) -> Result<Chat> {
+    let chat = create(dir, files_dir, provider, account_id, model, folder)?;
+    let set = (|| {
+        let mut set = chat.clone();
+        if !effort.is_empty() {
+            set = set_effort(dir, &chat.id, effort)?;
+        }
+        if mcp_off && provider == ProviderKind::ClaudeCode {
+            set = set_mcp_off(dir, &chat.id, true)?;
+        }
+        Ok(set)
+    })();
+    if set.is_err() {
+        let _ = delete(dir, &chat.id);
+    }
+    set
+}
+
 pub fn create(
     dir: &Path,
     files_dir: &Path,
@@ -440,7 +571,11 @@ pub fn create(
         folder: plain_path(&folder.to_string_lossy()).to_owned(),
         title: "New chat".into(),
         session: None,
+        resume_at: None,
         mcp_off: false,
+        runtime_mode: RuntimeMode::default(),
+        effort: String::new(),
+        plan: false,
         updated_at: now_ms(),
         messages: vec![],
     };
@@ -451,287 +586,6 @@ pub fn create(
 /// Tells Claude that Orkivo draws charts (Markdown.tsx renders ```chart blocks with Chart.js).
 /// One line: Windows refuses line breaks in arguments to a `.cmd` CLI ("batch file arguments are invalid").
 pub const CHART_HINT: &str = "Orkivo renders charts. Whenever you show numbers as a chart or graph, do not draw it with ASCII or Unicode blocks; write a fenced code block whose language is `chart` (the opening fence ```chart on its own line) and whose body is a plain JSON Chart.js config such as {\"type\": \"bar\", \"data\": {\"labels\": [\"A\", \"B\"], \"datasets\": [{\"label\": \"Count\", \"data\": [3, 5]}]}}, then a closing ``` line. Types: bar, line, pie, doughnut, polarArea, radar, scatter, bubble. JSON only (no functions or comments); colours and options are optional; at most 5000 data points.";
-
-/// CLI arguments for the chat; the prompt itself goes to stdin. `extra_dir` is another folder
-/// the AI may read (the chat's attachments when it works in a folder the user chose).
-/// `permission` is the approval helper's `--mcp-config`: with it every action, Bash included, is
-/// asked in the chat; without it Claude may edit files unasked and Bash is disabled.
-pub fn args(chat: &Chat, extra_dir: Option<&str>, permission: Option<&str>) -> Vec<String> {
-    let mut a: Vec<String> = match chat.provider {
-        ProviderKind::ClaudeCode => [
-            "-p",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-            "--append-system-prompt",
-            CHART_HINT,
-        ]
-        .map(str::to_owned)
-        .into_iter()
-        .chain(match permission {
-            Some(config) => vec![
-                "--permission-mode".into(),
-                "default".into(),
-                "--mcp-config".into(),
-                config.into(),
-                "--permission-prompt-tool".into(),
-                chat_permission::TOOL.into(),
-            ],
-            // Without the helper nobody could approve a command, so Bash stays off.
-            None => vec![
-                "--permission-mode".into(),
-                "acceptEdits".into(),
-                "--disallowedTools".into(),
-                "Bash".into(),
-            ],
-        })
-        .collect(),
-        ProviderKind::Codex => [
-            "exec",
-            "--json",
-            "--skip-git-repo-check",
-            "--sandbox",
-            "workspace-write",
-            "-C",
-            &chat.folder,
-        ]
-        .map(str::to_owned)
-        .to_vec(),
-    };
-    if chat.mcp_off && chat.provider == ProviderKind::ClaudeCode {
-        // Keeps only `--mcp-config`, i.e. the approval helper.
-        a.push("--strict-mcp-config".into());
-    }
-    if !chat.model.is_empty() {
-        a.extend(["--model".into(), chat.model.clone()]);
-    }
-    if let Some(d) = extra_dir {
-        a.extend(["--add-dir".into(), d.into()]);
-    }
-    match (chat.provider, &chat.session) {
-        (ProviderKind::ClaudeCode, Some(s)) => a.extend(["--resume".into(), s.clone()]),
-        (ProviderKind::Codex, Some(s)) => a.extend(["resume".into(), s.clone(), "-".into()]),
-        (ProviderKind::Codex, None) => a.push("-".into()),
-        _ => {}
-    }
-    a
-}
-
-fn file_name(path: &str) -> &str {
-    path.rsplit(['/', '\\']).next().unwrap_or(path)
-}
-
-fn step(kind: &str, label: impl Into<String>) -> Parsed {
-    let label: String = label.into().chars().take(200).collect();
-    Parsed::Step(Step {
-        kind: kind.into(),
-        label,
-    })
-}
-
-/// Plain-language description of a Claude Code tool call.
-fn claude_tool(name: &str, input: &Value) -> Parsed {
-    let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or_default();
-    match name {
-        "Read" => step("read", format!("Read {}", file_name(s("file_path")))),
-        "Write" => step("edit", format!("Wrote {}", file_name(s("file_path")))),
-        "Edit" | "MultiEdit" | "NotebookEdit" => step(
-            "edit",
-            format!(
-                "Edited {}",
-                file_name(if s("file_path").is_empty() {
-                    s("notebook_path")
-                } else {
-                    s("file_path")
-                })
-            ),
-        ),
-        "Glob" | "Grep" | "LS" => step(
-            "search",
-            format!("Searched files for {}", s("pattern"))
-                .trim()
-                .to_owned(),
-        ),
-        "WebSearch" => step("web", format!("Searched the web: {}", s("query"))),
-        "WebFetch" => step("web", format!("Opened {}", s("url"))),
-        "Bash" => step("command", format!("Ran {}", s("command"))),
-        other => match other.strip_prefix("mcp__") {
-            Some(rest) => {
-                let (server, tool) = rest.split_once("__").unwrap_or((rest, ""));
-                step("tool", format!("Used {tool} ({server})"))
-            }
-            None => step("tool", format!("Used {other}")),
-        },
-    }
-}
-
-fn parse_claude(v: &Value) -> Vec<Parsed> {
-    let str_at = |p: &str| v.pointer(p).and_then(Value::as_str);
-    match str_at("/type") {
-        Some("system") if str_at("/subtype") == Some("init") => {
-            let off = v
-                .get("mcp_servers")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter(|s| s.get("status").and_then(Value::as_str) != Some("connected"))
-                .filter_map(|s| s.get("name").and_then(Value::as_str))
-                .take(20)
-                .map(|n| n.chars().take(100).collect())
-                .collect();
-            str_at("/session_id")
-                .map(|s| Parsed::Session(s.into()))
-                .into_iter()
-                .chain([Parsed::Ready(off)])
-                .collect()
-        }
-        Some("system") if str_at("/subtype") == Some("api_retry") => {
-            let error = str_at("/error").unwrap_or("connection failed");
-            let status = v.get("error_status").and_then(Value::as_u64);
-            let reason = status.map_or(error.to_owned(), |s| format!("{error}, {s}"));
-            vec![Parsed::Retry(reason.chars().take(200).collect())]
-        }
-        Some("stream_event")
-            if str_at("/event/type") == Some("content_block_start")
-                && str_at("/event/content_block/type") == Some("text") =>
-        {
-            vec![Parsed::Break]
-        }
-        Some("stream_event")
-            if str_at("/event/type") == Some("content_block_delta")
-                && str_at("/event/delta/type") == Some("text_delta") =>
-        {
-            str_at("/event/delta/text")
-                .map(|t| vec![Parsed::Text(t.into())])
-                .unwrap_or_default()
-        }
-        // Only the main conversation: a subagent's own tool calls are left out.
-        Some("assistant") if v.get("parent_tool_use_id").is_none_or(Value::is_null) => v
-            .pointer("/message/content")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
-            .map(|b| {
-                claude_tool(
-                    b.get("name").and_then(Value::as_str).unwrap_or("tool"),
-                    b.get("input").unwrap_or(&Value::Null),
-                )
-            })
-            .collect(),
-        Some("rate_limit_event") => {
-            let info = |k: &str| v.pointer(&format!("/rate_limit_info/{k}"));
-            let minutes = match info("rateLimitType").and_then(Value::as_str) {
-                Some("five_hour") => 300,
-                Some("seven_day") => 10080,
-                _ => return vec![],
-            };
-            // `utilization` is a 0–1 fraction.
-            match info("utilization").and_then(Value::as_f64) {
-                Some(u) if (0.0..=1.0).contains(&u) => {
-                    vec![Parsed::Limit(crate::usage::UsageLimit {
-                        used_percent: u * 100.0,
-                        window_duration_mins: Some(minutes),
-                        resets_at: info("resetsAt").and_then(Value::as_u64),
-                    })]
-                }
-                _ => vec![],
-            }
-        }
-        Some("result") => {
-            let mut out: Vec<Parsed> = str_at("/session_id")
-                .map(|s| Parsed::Session(s.into()))
-                .into_iter()
-                .collect();
-            let failed = v.get("is_error").and_then(Value::as_bool) == Some(true)
-                || str_at("/subtype").is_some_and(|s| s != "success");
-            if failed {
-                let why = str_at("/result").map(str::to_owned).unwrap_or_else(|| {
-                    v.get("errors")
-                        .and_then(Value::as_array)
-                        .map(|e| {
-                            e.iter()
-                                .filter_map(Value::as_str)
-                                .collect::<Vec<_>>()
-                                .join("; ")
-                        })
-                        .unwrap_or_else(|| "The reply failed.".into())
-                });
-                out.push(Parsed::Failed(why));
-            } else if let Some(text) = str_at("/result") {
-                out.push(Parsed::Final(text.into()));
-            }
-            out
-        }
-        _ => vec![],
-    }
-}
-
-fn parse_codex(v: &Value) -> Vec<Parsed> {
-    let str_at = |p: &str| v.pointer(p).and_then(Value::as_str);
-    match str_at("/type") {
-        Some("thread.started") => str_at("/thread_id")
-            .map(|s| vec![Parsed::Session(s.into())])
-            .unwrap_or_default(),
-        Some("item.completed") if str_at("/item/type") == Some("agent_message") => {
-            str_at("/item/text")
-                .map(|t| vec![Parsed::Text(format!("{t}\n\n"))])
-                .unwrap_or_default()
-        }
-        Some("item.started") => match str_at("/item/type") {
-            Some("command_execution") => vec![step(
-                "command",
-                format!("Ran {}", str_at("/item/command").unwrap_or_default()),
-            )],
-            Some("web_search") => vec![step(
-                "web",
-                format!(
-                    "Searched the web: {}",
-                    str_at("/item/query").unwrap_or_default()
-                ),
-            )],
-            Some("mcp_tool_call") => vec![step(
-                "tool",
-                format!(
-                    "Used {} ({})",
-                    str_at("/item/tool").unwrap_or_default(),
-                    str_at("/item/server").unwrap_or_default()
-                ),
-            )],
-            _ => vec![],
-        },
-        Some("item.completed") if str_at("/item/type") == Some("file_change") => v
-            .pointer("/item/changes")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|c| c.get("path").and_then(Value::as_str))
-            .map(|p| step("edit", format!("Edited {}", file_name(p))))
-            .collect(),
-        Some("turn.failed") => vec![Parsed::Failed(
-            str_at("/error/message")
-                .unwrap_or("The reply failed.")
-                .into(),
-        )],
-        Some("error") => vec![Parsed::Failed(
-            str_at("/message").unwrap_or("The reply failed.").into(),
-        )],
-        _ => vec![],
-    }
-}
-
-fn parse(kind: ProviderKind, line: &str) -> Vec<Parsed> {
-    let Ok(v) = serde_json::from_str::<Value>(line) else {
-        return vec![];
-    };
-    match kind {
-        ProviderKind::ClaudeCode => parse_claude(&v),
-        ProviderKind::Codex => parse_codex(&v),
-    }
-}
 
 fn title_from(text: &str) -> String {
     let line = text
@@ -769,6 +623,7 @@ pub async fn send(
     validate_dir(&chat.folder)?;
     // A missing or replaced CLI fails here with its code, before the message is stored.
     cli_command(store, chat.provider, home).await?;
+    let skills = resolve_skills(store, &chat, home, text).await?;
     let private = private_dir(dir, &chat.id);
     let copied = copy_attachments(&private, attachments)?;
     let names: Vec<String> = copied
@@ -785,11 +640,6 @@ pub async fn send(
         for p in &copied {
             prompt.push_str(&format!("\n- {}", p.to_string_lossy()));
         }
-    }
-    if chat.session.is_none()
-        && let Some(r) = recap(&chat.messages)
-    {
-        prompt.insert_str(0, &r);
     }
     if chat.messages.is_empty() {
         chat.title = title_from(if text.is_empty() { &names[0] } else { text });
@@ -810,15 +660,21 @@ pub async fn send(
         store,
         &mut chat,
         home,
-        &prompt,
+        Some(&prompt),
+        &skills,
         extra.as_deref(),
         cancel,
         &mut reply,
         &mut emit,
     )
     .await;
-    if let Err(e) = outcome {
-        reply.error = Some(e.to_string());
+    match outcome {
+        // The CLI is too old to run any chat: the message stays unsent, like one refused before
+        // it ran (an untrusted executable), so the app can offer the update and send it again.
+        Err(e @ Error::Unsupported(_)) => return Err(e),
+        Err(_) if cancel.is_cancelled() => reply.stopped = true,
+        Err(e) => reply.error = Some(e.to_string()),
+        Ok(()) => {}
     }
     chat.messages.push(reply);
     chat.updated_at = now_ms();
@@ -826,486 +682,514 @@ pub async fn send(
     Ok(chat)
 }
 
-type PermissionRequest = (String, Value, oneshot::Sender<chat_permission::Reply>);
+const MAX_SKILLS_PER_MESSAGE: usize = 5;
 
-/// A running provider CLI. Fields drop in order: closing stdin first lets the CLI (and, behind a
-/// Windows `.cmd`, the real process `child` is not) end by itself.
-struct Process {
-    stdin: Option<tokio::process::ChildStdin>,
-    child: tokio::process::Child,
-    lines: mpsc::Receiver<String>,
-    permissions: mpsc::Receiver<PermissionRequest>,
-    errors: JoinHandle<String>,
-    /// Output reader and approval listener; aborted on drop.
-    _tasks: JoinSet<()>,
-    /// `context_key` it was started with.
-    key: u64,
-}
-
-/// A Claude process waiting for its chat's next message.
-struct Idle {
-    process: Process,
-    session: Option<String>,
-    /// Order of parking: finds the oldest, and tells an expiry timer whether it is still its process.
-    turn: u64,
-}
-
-static IDLE: std::sync::LazyLock<Mutex<HashMap<String, Idle>>> =
-    std::sync::LazyLock::new(Default::default);
-
-impl Process {
-    async fn start(
-        mut cmd: tokio::process::Command,
-        chat: &Chat,
-        extra_dir: Option<&str>,
-        key: u64,
-    ) -> Result<Process> {
-        // Claude asks the user through Orkivo's approval helper when it is available.
-        let (perm_tx, permissions) = mpsc::channel(8);
-        let mut tasks = JoinSet::new();
-        let mut permission = None;
-        if chat.provider == ProviderKind::ClaudeCode
-            && let Some(exe) = HELPER.get()
-        {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-            let addr = listener.local_addr()?.to_string();
-            let token = uuid::Uuid::new_v4().to_string();
-            permission = Some(chat_permission::mcp_config(exe, &addr, &token));
-            tasks.spawn(serve_permissions(listener, token, perm_tx));
+/// `$name` words of a message, as Codex marks a Skill: each once, in order, at most 100 (only
+/// those naming an installed Skill count toward its limit, see `resolve_skills`). Code (in
+/// backticks or a fenced block) is text, not a mention; punctuation around a word is not part
+/// of the name.
+fn skill_mentions(text: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    let mut fenced = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            continue;
         }
-        cmd.args(args(chat, extra_dir, permission.as_deref()))
-            .current_dir(&chat.folder)
-            // A task outliving its reply would start turns nobody asked for while the process waits.
-            .env("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| Error::Io(format!("cannot run {}: {e}", chat.provider.executable())))?;
-        let mut stderr = child.stderr.take().expect("piped stderr");
-        let errors = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = (&mut stderr).take(64 * 1024).read_to_end(&mut buf).await;
-            // Drain the rest so the CLI never blocks on a full pipe.
-            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-            String::from_utf8_lossy(&buf).into_owned()
-        });
-        // Lines arrive over a channel so waiting for them can be combined with approval requests.
-        let (line_tx, lines) = mpsc::channel::<String>(64);
-        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-        tasks.spawn(async move {
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match (&mut stdout)
-                    .take(MAX_LINE as u64)
-                    .read_line(&mut line)
-                    .await
-                {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        if line_tx.send(line.clone()).await.is_err() {
-                            break;
-                        }
+        if fenced {
+            continue;
+        }
+        // Inline code sits between backticks: every other piece of the line.
+        for prose in line.split('`').step_by(2) {
+            for word in prose.split_whitespace() {
+                let word = word.trim_start_matches(|c: char| "([{\"'".contains(c));
+                let Some(name) = word.strip_prefix('$') else {
+                    continue;
+                };
+                let name = name.trim_end_matches(|c: char| ".,;:!?)]}\"'".contains(c));
+                let ok = !name.is_empty()
+                    && name.len() <= 128
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-_:".contains(c));
+                if ok && !out.contains(&name) {
+                    out.push(name);
+                    if out.len() == 100 {
+                        return out;
                     }
                 }
             }
-        });
-        Ok(Process {
-            stdin: child.stdin.take(),
-            child,
-            lines,
-            permissions,
-            errors,
-            _tasks: tasks,
-            key,
-        })
+        }
     }
+    out
+}
 
-    /// Still running, and silent since its last reply (leftover output would be read as the next one).
-    fn is_ready(&mut self) -> bool {
-        loop {
-            match self.lines.try_recv() {
-                Ok(line) if parse(ProviderKind::ClaudeCode, &line).is_empty() => {}
-                Ok(_) | Err(mpsc::error::TryRecvError::Disconnected) => return false,
-                Err(mpsc::error::TryRecvError::Empty) => break,
+/// Codex invokes a Skill as its own input item with the `SKILL.md` path: each `$name` of the
+/// message that names one of the chat account's Skills becomes one (other `$words` stay text).
+/// Claude Code reads `/<name>` at the start of the text instead, so it needs none.
+async fn resolve_skills(
+    store: &Store,
+    chat: &Chat,
+    home: Option<&str>,
+    text: &str,
+) -> Result<Vec<(String, String)>> {
+    let names = skill_mentions(text);
+    if names.is_empty() || chat.provider != ProviderKind::Codex {
+        return Ok(vec![]);
+    }
+    let installed =
+        crate::inventory::chat_skills(store, chat.provider, home, Some(&chat.folder)).await?;
+    Ok(names
+        .into_iter()
+        .filter_map(|n| installed.iter().find(|s| s.name == n))
+        // Codex takes the path as a string: one that is not valid UTF-8 cannot be sent.
+        .filter_map(|s| Some((s.name.clone(), s.path.to_str()?.to_owned())))
+        // Counted among Skills only: prices or `$HOME` before a Skill never push it out.
+        .take(MAX_SKILLS_PER_MESSAGE)
+        .collect())
+}
+
+const MAX_FILE_RESULTS: usize = 50;
+const MAX_FILES_SCANNED: usize = 20_000;
+const SKIPPED_DIRS: [&str; 8] = [
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".venv",
+    "__pycache__",
+];
+
+/// Files in `folder` whose relative path contains `query` (any case), for `@` in the composer:
+/// shallow ones first, symlinks not followed, bounded in what is read and returned.
+pub fn find_files(folder: &str, query: &str) -> Result<Vec<String>> {
+    if query.len() > 200 {
+        return Err(Error::InvalidInput("The search is too long.".into()));
+    }
+    let root = validate_dir(folder)?;
+    // Results use `/`, so a Windows user typing `src\app` matches them too.
+    let query = query.replace('\\', "/").to_lowercase();
+    let mut out = Vec::new();
+    let mut scanned = 0;
+    let mut queue = std::collections::VecDeque::from([root.clone()]);
+    while let Some(dir) = queue.pop_front() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        // Sorted for a stable order, but never more read than the scan may still look at.
+        let mut entries: Vec<_> = entries
+            .flatten()
+            .take(MAX_FILES_SCANNED + 1 - scanned)
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            scanned += 1;
+            if scanned > MAX_FILES_SCANNED {
+                return Ok(out);
+            }
+            // Not `is_dir` on the path: a symlink, or a junction on Windows, is not followed.
+            let Ok(kind) = e.file_type() else { continue };
+            let name = e.file_name().to_string_lossy().into_owned();
+            if kind.is_dir() {
+                // Any case: `Node_Modules` is the same folder on macOS and Windows.
+                if !SKIPPED_DIRS.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+                    queue.push_back(e.path());
+                }
+            } else if kind.is_file() {
+                let Ok(rel) = e.path().strip_prefix(&root).map(|r| r.to_path_buf()) else {
+                    continue;
+                };
+                // `/` on every platform: the AI reads it as a path relative to the chat folder.
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if rel.to_lowercase().contains(&query) {
+                    out.push(rel);
+                    if out.len() == MAX_FILE_RESULTS {
+                        return Ok(out);
+                    }
+                }
             }
         }
-        matches!(self.child.try_wait(), Ok(None))
     }
-
-    /// Lets the CLI end by itself (stopping its MCP servers); killed after 5 seconds.
-    async fn close(mut self) {
-        drop(self.stdin.take());
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await;
-    }
+    Ok(out)
 }
 
-/// Everything a running Claude read at start. A change (another model, account or MCP server, an
-/// edited CLAUDE.md, a new sign-in) gives another key, so the next message starts a new process.
-fn context_key(program: &Path, chat: &Chat, home: Option<&str>, extra_dir: Option<&str>) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::hash::DefaultHasher::new();
-    let plain = Chat {
-        session: None,
-        messages: vec![],
-        ..chat.clone()
+/// Compacts the chat's conversation in the provider (docs §6.4), streamed like a reply. The chat
+/// keeps a marker message; later replies continue from the summary.
+pub async fn compact(
+    store: &Store,
+    dir: &Path,
+    id: &str,
+    home: Option<&str>,
+    cancel: &CancellationToken,
+    mut emit: impl FnMut(ChatEvent),
+) -> Result<Chat> {
+    let mut chat = get(dir, id)?;
+    // As for a message: an old folder form drops a Claude session, and a CLI that changed or is
+    // no longer trusted is refused here, so the app can ask to confirm it again.
+    fix_folder(&mut chat);
+    if chat.session.is_none() {
+        return Err(Error::InvalidInput(
+            "There is nothing to compact yet.".into(),
+        ));
+    }
+    validate_dir(&chat.folder)?;
+    cli_command(store, chat.provider, home).await?;
+    let mut reply = Message {
+        role: "assistant".into(),
+        ..Default::default()
     };
-    (args(&plain, extra_dir, None), &chat.folder, home).hash(&mut h);
-    let folder = Path::new(&chat.folder);
-    let mut files = vec![program.to_owned()];
-    files.extend(
-        [
-            "CLAUDE.md",
-            "CLAUDE.local.md",
-            ".mcp.json",
-            ".claude/settings.json",
-            ".claude/settings.local.json",
-        ]
-        .map(|f| folder.join(f)),
-    );
-    if let Ok(dir) = crate::inventory::home(chat.provider, home) {
-        files.extend(["CLAUDE.md", "settings.json", ".credentials.json"].map(|f| dir.join(f)));
-    }
-    for f in files {
-        let stamp: Option<(u64, Option<SystemTime>)> = std::fs::metadata(&f)
-            .ok()
-            .map(|m| (m.len(), m.modified().ok()));
-        (f, stamp).hash(&mut h);
-    }
-    // Claude rewrites `.claude.json` all the time; only its MCP servers matter here.
-    if let Some(v) = crate::mcp_servers::claude_json(home)
-        .ok()
-        .and_then(|f| std::fs::read(f).ok())
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-    {
-        for servers in [
-            v.get("mcpServers"),
-            v.get("projects")
-                .and_then(|p| p.get(&chat.folder))
-                .and_then(|p| p.get("mcpServers")),
-        ] {
-            servers.map(Value::to_string).hash(&mut h);
+    let outcome = run(
+        store,
+        &mut chat,
+        home,
+        None,
+        &[],
+        None,
+        cancel,
+        &mut reply,
+        &mut emit,
+    )
+    .await;
+    match outcome {
+        Err(e @ Error::Unsupported(_)) => return Err(e),
+        Err(_) if cancel.is_cancelled() => reply.stopped = true,
+        Err(e) => reply.error = Some(e.to_string()),
+        Ok(()) => {
+            // Claude reports nothing that marks it in the reply.
+            if !reply.steps.iter().any(|s| s.kind == COMPACT_STEP) {
+                reply.steps.push(Step {
+                    kind: COMPACT_STEP.into(),
+                    label: "Compacted the conversation".into(),
+                });
+            }
+            reply.text.clear();
         }
     }
-    h.finish()
+    chat.messages.push(reply);
+    chat.updated_at = now_ms();
+    save(dir, &chat)?;
+    Ok(chat)
 }
 
-/// The chat's waiting process, when it still fits. One that does not is closed.
-fn take_idle(chat: &Chat, key: u64) -> Option<Process> {
-    let mut idle = IDLE.lock().unwrap().remove(&chat.id)?;
-    if idle.process.key == key && idle.session == chat.session && idle.process.is_ready() {
-        return Some(idle.process);
+/// Sends a message to the chat's running reply (docs §6.2). The reply so far, then the message,
+/// are saved when the AI takes it.
+pub async fn steer(id: &str, text: &str) -> Result<()> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > MAX_PROMPT {
+        return Err(Error::InvalidInput(
+            "Write a message (at most 100 KB).".into(),
+        ));
     }
-    tokio::spawn(idle.process.close());
-    None
+    let tx = STEERS
+        .lock()
+        .unwrap()
+        .get(check_id(id)?)
+        .cloned()
+        .ok_or(Error::NotRunning)?;
+    let (done, answer) = oneshot::channel();
+    tx.send((text.to_owned(), done))
+        .await
+        .map_err(|_| Error::NotRunning)?;
+    answer.await.map_err(|_| Error::NotRunning)?
 }
 
-/// Keeps the process for the chat's next message, for at most `IDLE_TIMEOUT`.
-fn park(chat: &Chat, process: Process) {
-    static TURN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let turn = TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let oldest = {
-        let mut all = IDLE.lock().unwrap();
-        all.insert(
-            chat.id.clone(),
-            Idle {
-                process,
-                session: chat.session.clone(),
-                turn,
-            },
-        );
-        let oldest = all
-            .iter()
-            .min_by_key(|(_, i)| i.turn)
-            .map(|(k, _)| k.clone());
-        (all.len() > MAX_IDLE)
-            .then(|| all.remove(&oldest?))
-            .flatten()
-    };
-    if let Some(i) = oldest {
-        tokio::spawn(i.process.close());
-    }
-    let id = chat.id.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(IDLE_TIMEOUT).await;
-        let expired = {
-            let mut all = IDLE.lock().unwrap();
-            (all.get(&id).map(|i| i.turn) == Some(turn))
-                .then(|| all.remove(&id))
-                .flatten()
-        };
-        if let Some(i) = expired {
-            i.process.close().await;
-        }
-    });
-}
+/// Keeps a chat's steer channel registered while its reply runs.
+struct Steering(String);
 
-/// Ends waiting Claude processes: one chat's, or all (`None`).
-pub fn close_idle(id: Option<&str>) {
-    let mut all = IDLE.lock().unwrap();
-    match id {
-        Some(id) => drop(all.remove(id)),
-        None => all.clear(),
+impl Drop for Steering {
+    fn drop(&mut self) {
+        STEERS.lock().unwrap().remove(&self.0);
     }
 }
 
-/// One message as the CLI reads it on stdin: a JSON line for Claude, plain text for Codex.
-fn input(provider: ProviderKind, text: &str) -> String {
-    match provider {
-        ProviderKind::ClaudeCode => {
-            let message =
-                serde_json::json!({"type": "user", "message": {"role": "user", "content": text}});
-            format!("{message}\n")
-        }
-        ProviderKind::Codex => text.to_owned(),
-    }
-}
-
-/// Claude's last line for a message; the process then waits for the next one.
-fn ends_turn(line: &str) -> bool {
-    line.contains("\"result\"")
-        && serde_json::from_str::<Value>(line).is_ok_and(|v| v["type"] == "result")
-}
-
+/// One reply (`prompt`), or a compaction (`None`).
 #[allow(clippy::too_many_arguments)] // one turn's inputs; grouping them adds nothing.
 async fn run(
     store: &Store,
     chat: &mut Chat,
     home: Option<&str>,
-    text: &str,
+    prompt: Option<&str>,
+    skills: &[(String, String)],
     extra_dir: Option<&str>,
     cancel: &CancellationToken,
     reply: &mut Message,
     emit: &mut impl FnMut(ChatEvent),
 ) -> Result<()> {
-    let claude = chat.provider == ProviderKind::ClaudeCode;
-    let started = Instant::now();
-    if claude {
-        emit(ChatEvent::Waiting {
-            text: Some("Starting Claude Code".into()),
-        });
-    }
-    let cmd = cli_command(store, chat.provider, home).await?;
-    let key = context_key(Path::new(cmd.as_std().get_program()), chat, home, extra_dir);
-    let mut process = match take_idle(chat, key) {
-        Some(p) => p,
-        None => Process::start(cmd, chat, extra_dir, key).await?,
-    };
-    let mut stdin = process.stdin.take().expect("piped stdin");
-    let prompt = input(chat.provider, text);
-    // Written concurrently so a CLI that streams before reading all input cannot deadlock.
-    let writer = tokio::spawn(async move {
-        let _ = stdin.write_all(prompt.as_bytes()).await;
-        let _ = stdin.flush().await;
-        // Codex starts when its input ends; Claude's stays open for the next message.
-        claude.then_some(stdin)
+    let (tx, mut steer) = mpsc::channel(4);
+    // A compaction takes no messages: its summary replaces the reply text they would join.
+    let _steering = prompt.is_some().then(|| {
+        STEERS.lock().unwrap().insert(chat.id.clone(), tx);
+        Steering(chat.id.clone())
     });
-    let (mut failed, mut final_text) = (None, None);
-    let mut limits = Vec::new();
-    let mut waiting: Vec<String> = Vec::new();
-    let mut answered = false;
-    // `None`: the reply is complete and the process still runs.
-    let read = async {
-        loop {
-            tokio::select! {
-                line = process.lines.recv() => {
-                    let Some(line) = line else { break };
-                    for p in parse(chat.provider, &line) {
-                        if matches!(p, Parsed::Text(_) | Parsed::Step(_) | Parsed::Final(_) | Parsed::Failed(_))
-                            && !answered
-                            && let Some(w) = &mut reply.wait
-                        {
-                            answered = true;
-                            w.model_ms = (started.elapsed().as_millis() as u64).saturating_sub(w.start_ms);
-                            emit(ChatEvent::Waiting { text: None });
-                        }
-                        match p {
-                            Parsed::Session(s) => chat.session = Some(s),
-                            Parsed::Ready(mcp) if reply.wait.is_none() => {
-                                reply.wait = Some(Wait {
-                                    start_ms: started.elapsed().as_millis() as u64,
-                                    mcp,
-                                    ..Default::default()
-                                });
-                                emit(ChatEvent::Waiting { text: None });
-                            }
-                            Parsed::Retry(reason) => {
-                                if let Some(w) = &mut reply.wait {
-                                    w.retries += 1;
-                                    emit(ChatEvent::Waiting {
-                                        text: Some(format!("Claude is trying again ({reason})")),
-                                    });
-                                    w.reason = Some(reason);
-                                }
-                            }
-                            Parsed::Text(t) if reply.text.len() < MAX_REPLY => {
-                                reply.text.push_str(&t);
-                                emit(ChatEvent::Text { text: t });
-                            }
-                            Parsed::Break if !reply.text.is_empty() && !reply.text.ends_with("\n\n") => {
-                                let gap = if reply.text.ends_with('\n') { "\n" } else { "\n\n" };
-                                reply.text.push_str(gap);
-                                emit(ChatEvent::Text { text: gap.into() });
-                            }
-                            Parsed::Step(s) if reply.steps.len() < MAX_STEPS => {
-                                reply.steps.push(s.clone());
-                                emit(ChatEvent::Step { step: s });
-                            }
-                            Parsed::Final(t) => final_text = Some(t),
-                            Parsed::Failed(why) => failed = Some(why),
-                            Parsed::Limit(l) => limits.push(l),
-                            _ => {}
-                        }
-                    }
-                    if claude && ends_turn(&line) {
-                        return Ok(None);
-                    }
-                }
-                Some((tool, input, answer)) = process.permissions.recv() => {
-                    let id = uuid::Uuid::new_v4().to_string();
-                    let Parsed::Step(step) = claude_tool(&tool, &input) else { continue };
-                    let detail: String = serde_json::to_string_pretty(&input)
-                        .unwrap_or_default()
-                        .chars()
-                        .take(4000)
-                        .collect();
-                    let questions = (tool == "AskUserQuestion")
-                        .then(|| input.get("questions").cloned())
-                        .flatten();
-                    PENDING.lock().unwrap().insert(id.clone(), answer);
-                    waiting.push(id.clone());
-                    emit(ChatEvent::Permission { id, tool, step, detail, questions });
-                }
-            }
-        }
-        process.child.wait().await.map(Some)
-    };
-    let outcome = tokio::select! {
-        status = tokio::time::timeout(TURN_TIMEOUT, read) => Some(status),
-        () = cancel.cancelled() => None,
-    };
-    // Unanswered requests are denied when their senders drop.
-    {
-        let mut pending = PENDING.lock().unwrap();
-        for id in &waiting {
-            pending.remove(id);
-        }
+    if chat.provider == ProviderKind::Codex {
+        let engine = codex::engine(store, home).await?;
+        return engine
+            .turn(chat, prompt, skills, cancel, &mut steer, reply, emit)
+            .await;
     }
-    let Some(status) = outcome else {
-        writer.abort();
-        let _ = process.child.kill().await;
-        return Err(Error::Io("Stopped.".into()));
+    let (text, user) = match prompt {
+        Some(p) => (p, true),
+        None => ("/compact", false),
     };
-    let status = match status {
-        Ok(status) => status?,
-        Err(_) => {
-            writer.abort();
-            return Err(Error::Io(
-                "The reply took longer than 30 minutes and was stopped.".into(),
-            ));
-        }
-    };
-    // Default logins have no usage snapshot; a failed write must not fail the reply.
-    if let Some(account) = chat.account_id.as_deref() {
-        let _ = crate::usage::record_claude_limits(store, account, limits).await;
-    }
-    if reply.text.trim().is_empty()
-        && let Some(t) = final_text
-    {
-        reply.text = t.chars().take(MAX_REPLY).collect();
-        emit(ChatEvent::Text {
-            text: reply.text.clone(),
-        });
-    }
-    let Some(status) = status else {
-        process.stdin = writer.await.ok().flatten();
-        // After a failure (e.g. signed out) the next message starts clean.
-        if failed.is_none() && process.stdin.is_some() {
-            park(chat, process);
-        } else {
-            tokio::spawn(process.close());
-        }
-        return failed.map_or(Ok(()), |why| {
-            Err(Error::Io(why.chars().take(2000).collect()))
-        });
-    };
-    writer.abort();
-    if let Some(why) = failed {
-        return Err(Error::Io(why.chars().take(2000).collect()));
-    }
-    // Claude always ends a reply with a result, so its exit without one is a failure too.
-    if (claude || !status.success()) && reply.text.trim().is_empty() {
-        let stderr = process.errors.await.unwrap_or_default();
-        let why: String = stderr
-            .trim()
-            .chars()
-            .rev()
-            .take(2000)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        return Err(Error::Io(if why.is_empty() {
-            format!("{} exited with {status}", chat.provider.executable())
-        } else {
-            why
-        }));
-    }
-    Ok(())
+    claude::turn(
+        store, chat, home, text, user, extra_dir, cancel, &mut steer, reply, emit,
+    )
+    .await
 }
 
-/// Accepts the approval helper's requests for one process: `{token, tool, input}` in, `allow`/`deny` out.
-async fn serve_permissions(
-    listener: tokio::net::TcpListener,
-    token: String,
-    requests: mpsc::Sender<(String, Value, oneshot::Sender<chat_permission::Reply>)>,
-) {
-    while let Ok((stream, _)) = listener.accept().await {
-        let (token, requests) = (token.clone(), requests.clone());
-        tokio::spawn(async move {
-            let (read, mut write) = stream.into_split();
-            let mut line = String::new();
-            if BufReader::new(read)
-                .take(MAX_LINE as u64)
-                .read_line(&mut line)
-                .await
-                .is_err()
-            {
-                return;
+/// Where a revert or fork to reply `index` goes in the provider: the reply's own id, and the
+/// first later user message and reply ids. Refused for a reply that is not the end of its turn.
+struct Cut<'a> {
+    at: Option<&'a str>,
+    next_user: Option<&'a str>,
+    next_reply: Option<&'a str>,
+    /// False when the first later message or reply has no id (a failed turn, an older chat): the
+    /// provider cannot be cut there, so nothing after the cut may be kept by an id further on.
+    exact: bool,
+}
+
+fn cut(chat: &Chat, index: usize) -> Result<Cut<'_>> {
+    let m = chat
+        .messages
+        .get(index)
+        .filter(|m| m.role == "assistant")
+        .ok_or_else(|| Error::InvalidInput("Pick a reply.".into()))?;
+    let later = &chat.messages[index + 1..];
+    let first = |role: &str| later.iter().find(|m| m.role == role);
+    let id_of = |role: &str| first(role).and_then(|m| m.turn_id.as_deref());
+    let c = Cut {
+        at: m.turn_id.as_deref(),
+        next_user: id_of("user"),
+        next_reply: id_of("assistant"),
+        exact: ["user", "assistant"]
+            .iter()
+            .all(|r| first(r).is_none_or(|m| m.turn_id.is_some())),
+    };
+    if chat.provider == ProviderKind::Codex && c.at.is_some() && c.next_reply == c.at {
+        return Err(Error::InvalidInput(
+            "Pick the end of that reply: a message sent while it ran belongs to it.".into(),
+        ));
+    }
+    Ok(c)
+}
+
+/// A compaction after reply `index`: Claude cannot resume before it.
+fn compacted_after(chat: &Chat, index: usize) -> bool {
+    chat.messages[index + 1..]
+        .iter()
+        .any(|m| m.steps.iter().any(|s| s.kind == COMPACT_STEP))
+}
+
+/// What a revert did; `files_restored` is for Claude: `None` when no files needed it.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reverted {
+    pub chat: Chat,
+    pub files_restored: Option<bool>,
+}
+
+/// Goes back to reply `index` (docs §6.4): later messages are removed and the AI forgets them.
+/// Claude also restores the files it changed since, while its process runs (decision
+/// 2026-12-14); Codex keeps the files. Without provider ids the next message starts a new
+/// session with a recap of what is left.
+pub async fn revert(
+    store: &Store,
+    dir: &Path,
+    id: &str,
+    home: Option<&str>,
+    index: usize,
+) -> Result<Reverted> {
+    let mut chat = get(dir, id)?;
+    let c = cut(&chat, index)?;
+    let (at, next_user, next_reply, exact) = (
+        c.at.map(str::to_owned),
+        c.next_user.map(str::to_owned),
+        c.next_reply.map(str::to_owned),
+        c.exact,
+    );
+    let mut files_restored = None;
+    match chat.provider {
+        ProviderKind::Codex => match (at, next_reply) {
+            (Some(_), Some(before)) if chat.session.is_some() && exact => {
+                codex::engine(store, home)
+                    .await?
+                    .revert(&mut chat, &before)
+                    .await?;
             }
-            let Ok(req) = serde_json::from_str::<Value>(&line) else {
-                return;
-            };
-            let reply = if req.get("token").and_then(Value::as_str) == Some(token.as_str()) {
-                let (tx, rx) = oneshot::channel();
-                let tool = req
-                    .get("tool")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool")
-                    .to_owned();
-                let input = req.get("input").cloned().unwrap_or(Value::Null);
-                if requests.send((tool, input, tx)).await.is_ok() {
-                    rx.await.unwrap_or(None)
-                } else {
-                    None
+            (_, None) if exact => {}
+            _ => chat.session = None,
+        },
+        ProviderKind::ClaudeCode => {
+            if let Some(user) = &next_user {
+                files_restored = Some(claude::rewind(&chat.id, user).await);
+            } else if !exact {
+                // A later message without its id: where Claude's file checkpoint is is unknown.
+                files_restored = Some(false);
+            }
+            // The next message starts a process that resumes up to the reply and forks.
+            claude::close_idle(Some(&chat.id));
+            match at {
+                Some(at) if chat.session.is_some() && !compacted_after(&chat, index) => {
+                    chat.resume_at = Some(at);
                 }
-            } else {
-                None
+                _ => chat.session = None,
+            }
+        }
+    }
+    chat.messages.truncate(index + 1);
+    chat.updated_at = now_ms();
+    save(dir, &chat)?;
+    Ok(Reverted {
+        chat,
+        files_restored,
+    })
+}
+
+/// A new chat with the messages up to reply `index`, continuing from there in a new provider
+/// session or thread; the files are shared.
+pub async fn fork(
+    store: &Store,
+    dir: &Path,
+    id: &str,
+    home: Option<&str>,
+    index: usize,
+) -> Result<Chat> {
+    let mut chat = get(dir, id)?;
+    let c = cut(&chat, index)?;
+    let (at, next_reply, exact) = (
+        c.at.map(str::to_owned),
+        c.next_reply.map(str::to_owned),
+        c.exact,
+    );
+    let mut forked = Chat {
+        id: uuid::Uuid::new_v4().to_string(),
+        title: format!("{} (fork)", chat.title)
+            .chars()
+            .take(TITLE_CHARS + 7)
+            .collect(),
+        messages: chat.messages[..=index].to_vec(),
+        updated_at: now_ms(),
+        resume_at: None,
+        // Full access is confirmed per chat; the fork is another chat, so it asks first again.
+        runtime_mode: match chat.runtime_mode {
+            RuntimeMode::FullAccess => RuntimeMode::ApprovalRequired,
+            mode => mode,
+        },
+        ..chat.clone()
+    };
+    match chat.provider {
+        ProviderKind::Codex => {
+            // Without exact ids the fork starts a new thread with a recap of its messages.
+            forked.session = match (&at, chat.session.is_some() && exact) {
+                (Some(_), true) => Some(
+                    codex::engine(store, home)
+                        .await?
+                        .fork(&mut chat, next_reply.as_deref())
+                        .await?,
+                ),
+                _ => None,
             };
-            let line = match reply {
-                None => "deny\n".to_owned(),
-                Some(Value::Null) => "allow\n".to_owned(),
-                Some(answers) => format!("allow {answers}\n"),
-            };
-            let _ = write.write_all(line.as_bytes()).await;
-        });
+        }
+        ProviderKind::ClaudeCode => match at {
+            Some(at) if chat.session.is_some() && !compacted_after(&chat, index) => {
+                forked.resume_at = Some(at);
+            }
+            _ => forked.session = None,
+        },
+    }
+    save(dir, &forked)?;
+    Ok(forked)
+}
+
+/// Renames the chat; the provider's own list follows while its CLI runs.
+pub async fn rename(dir: &Path, id: &str, home: Option<&str>, title: &str) -> Result<Chat> {
+    let title = title.trim();
+    if title.is_empty() || title.chars().count() > 200 || title.chars().any(char::is_control) {
+        return Err(Error::InvalidInput(
+            "Use one line of at most 200 characters.".into(),
+        ));
+    }
+    let mut chat = get(dir, id)?;
+    chat.title = title.to_owned();
+    save(dir, &chat)?;
+    if let Some(session) = &chat.session {
+        // Best effort: the provider's list is a convenience, Orkivo's title is what counts.
+        let _ = match chat.provider {
+            ProviderKind::Codex => codex::rename(home, session, title).await,
+            ProviderKind::ClaudeCode => claude::rename(&chat.id, session, title).await,
+        };
+    }
+    Ok(chat)
+}
+
+/// The MCP servers of the chat's running CLI; `None` while none runs for it.
+pub async fn mcp_status(
+    dir: &Path,
+    id: &str,
+    home: Option<&str>,
+) -> Result<Option<Vec<McpServer>>> {
+    let chat = get(dir, id)?;
+    match chat.provider {
+        ProviderKind::Codex => codex::mcp_status(home).await,
+        ProviderKind::ClaudeCode => match claude::mcp_status(&chat.id).await {
+            Err(Error::NotRunning) => Ok(None),
+            other => other.map(Some),
+        },
+    }
+}
+
+/// Connects an MCP server of the chat's running CLI again (Codex reloads all of them).
+pub async fn mcp_reconnect(dir: &Path, id: &str, home: Option<&str>, name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 100 || name.chars().any(char::is_control) {
+        return Err(Error::InvalidInput("invalid MCP server name".into()));
+    }
+    let chat = get(dir, id)?;
+    match chat.provider {
+        ProviderKind::Codex => codex::mcp_reload(home).await,
+        ProviderKind::ClaudeCode => claude::mcp_reconnect(&chat.id, name).await,
+    }
+}
+
+/// Background terminals (Codex) or tasks (Claude) still running for the chat (docs §6.6).
+pub async fn tasks(dir: &Path, id: &str, home: Option<&str>) -> Result<Vec<TaskInfo>> {
+    let chat = get(dir, id)?;
+    Ok(match (chat.provider, &chat.session) {
+        (ProviderKind::ClaudeCode, _) => claude::tasks(&chat.id),
+        (ProviderKind::Codex, Some(thread)) => codex::tasks(home, thread).await,
+        (ProviderKind::Codex, None) => vec![],
+    })
+}
+
+/// Stops one of the chat's tasks, or all (`task` None).
+pub async fn stop_tasks(
+    dir: &Path,
+    id: &str,
+    home: Option<&str>,
+    task: Option<&str>,
+) -> Result<()> {
+    let task = task.map(check_task_id).transpose()?;
+    let chat = get(dir, id)?;
+    match (chat.provider, &chat.session) {
+        (ProviderKind::ClaudeCode, _) => claude::stop_tasks(&chat.id, task).await,
+        (ProviderKind::Codex, Some(thread)) => codex::stop_tasks(home, thread, task).await,
+        (ProviderKind::Codex, None) => Ok(()),
+    }
+}
+
+/// The chat's tab closed: a Codex thread stops streaming to its app-server (docs §8); what it
+/// left running stays, listed and stoppable when the chat opens again.
+pub async fn close(dir: &Path, id: &str, home: Option<&str>) -> Result<()> {
+    let chat = get(dir, id)?;
+    match (chat.provider, &chat.session) {
+        (ProviderKind::Codex, Some(thread)) => codex::unsubscribe(home, thread).await,
+        _ => Ok(()),
     }
 }
 
 /// Answers an approval request shown in a chat. `answers` (question → answer) is for
-/// `AskUserQuestion`; it is bounded so it fits the helper's answer line.
+/// `AskUserQuestion`; it is bounded before it goes to the CLI.
 pub fn answer_permission(
     id: &str,
     allow: bool,
@@ -1327,11 +1211,6 @@ pub fn answer_permission(
     Ok(())
 }
 
-/// Orkivo's own executable, run in `chat_permission::MCP_ARG` helper mode.
-pub fn configure_permission_helper(exe: &Path) {
-    let _ = HELPER.set(exe.to_string_lossy().into_owned());
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1345,7 +1224,11 @@ mod tests {
             folder: "/data/chat".into(),
             title: "t".into(),
             session: session.map(Into::into),
+            resume_at: None,
             mcp_off: false,
+            runtime_mode: RuntimeMode::default(),
+            effort: String::new(),
+            plan: false,
             updated_at: 0,
             messages: vec![],
         }
@@ -1370,183 +1253,197 @@ mod tests {
     }
 
     #[test]
-    fn mcp_off_is_saved_and_only_changes_claude() {
+    fn mcp_off_and_runtime_mode_are_saved() {
         let dir = tempfile::tempdir().unwrap();
-        let strict = |c: &Chat| args(c, None, Some("{}")).contains(&"--strict-mcp-config".into());
-        for (provider, expected) in [
-            (ProviderKind::ClaudeCode, true),
-            (ProviderKind::Codex, false),
-        ] {
-            let c = chat(provider, None, "");
-            assert!(!strict(&c));
-            save(dir.path(), &c).unwrap();
-            set_mcp_off(dir.path(), &c.id, true).unwrap();
-            let off = get(dir.path(), &c.id).unwrap();
-            assert!(off.mcp_off);
-            assert_eq!(strict(&off), expected);
-        }
-        // Chats saved before this setting keep their servers.
+        let strict = |c: &Chat| claude::args(c, None).contains(&"--strict-mcp-config".into());
+        let c = chat(ProviderKind::ClaudeCode, None, "");
+        assert!(!strict(&c));
+        save(dir.path(), &c).unwrap();
+        set_mcp_off(dir.path(), &c.id, true).unwrap();
+        let off = get(dir.path(), &c.id).unwrap();
+        assert!(off.mcp_off);
+        assert!(strict(&off));
+
+        let auto = set_runtime_mode(dir.path(), &c.id, RuntimeMode::Auto, false).unwrap();
+        assert_eq!(
+            get(dir.path(), &c.id).unwrap().runtime_mode,
+            RuntimeMode::Auto
+        );
+        assert_eq!(auto.runtime_mode, RuntimeMode::Auto);
+        let refused = set_runtime_mode(dir.path(), &c.id, RuntimeMode::FullAccess, false);
+        assert_eq!(refused.unwrap_err().code(), "INVALID_INPUT");
+        let full = set_runtime_mode(dir.path(), &c.id, RuntimeMode::FullAccess, true).unwrap();
+        assert_eq!(full.runtime_mode, RuntimeMode::FullAccess);
+        assert_eq!(
+            serde_json::to_value(&full).unwrap()["runtimeMode"],
+            "full-access"
+        );
+
+        // Effort: one of the model's levels; another model clears it.
+        let high = set_effort(dir.path(), &c.id, "high").unwrap();
+        assert_eq!(high.effort, "high");
+        assert!(
+            claude::args(&high, None)
+                .windows(2)
+                .any(|w| w == ["--effort", "high"])
+        );
+        assert!(set_effort(dir.path(), &c.id, "--max").is_err());
+        assert!(
+            set_model(dir.path(), &c.id, "sonnet")
+                .unwrap()
+                .effort
+                .is_empty()
+        );
+        assert!(set_plan(dir.path(), &c.id, true).unwrap().plan);
+
+        // Chats saved before these settings keep their servers and ask first.
         let mut old = serde_json::to_value(chat(ProviderKind::ClaudeCode, None, "")).unwrap();
         old.as_object_mut().unwrap().remove("mcpOff");
-        assert!(!serde_json::from_value::<Chat>(old).unwrap().mcp_off);
+        old.as_object_mut().unwrap().remove("runtimeMode");
+        let old = serde_json::from_value::<Chat>(old).unwrap();
+        assert!(!old.mcp_off);
+        assert_eq!(old.runtime_mode, RuntimeMode::ApprovalRequired);
     }
 
-    #[test]
-    fn args_resume_and_keep_the_prompt_off_the_command_line() {
-        let claude = args(
-            &chat(ProviderKind::ClaudeCode, Some("s1"), "haiku"),
-            None,
-            None,
-        );
-        assert!(
-            claude
-                .windows(2)
-                .any(|w| w == ["--disallowedTools", "Bash"])
-        );
-        assert!(
-            claude
-                .windows(2)
-                .any(|w| w == ["--permission-mode", "acceptEdits"])
-        );
-        assert!(claude.ends_with(&[
-            "--model".into(),
-            "haiku".into(),
-            "--resume".into(),
-            "s1".into()
-        ]));
-        let first = args(
-            &chat(ProviderKind::Codex, None, ""),
-            Some("/data/att"),
-            None,
-        );
-        assert!(first.windows(2).any(|w| w == ["--add-dir", "/data/att"]));
-        assert!(
-            first
-                .windows(2)
-                .any(|w| w == ["--sandbox", "workspace-write"])
-        );
-        assert_eq!(first.last().unwrap(), "-");
-        let next = args(&chat(ProviderKind::Codex, Some("t1"), ""), None, None);
-        let asks = args(&chat(ProviderKind::ClaudeCode, None, ""), None, Some("{}"));
-        assert!(
-            asks.windows(2)
-                .any(|w| w == ["--permission-prompt-tool", chat_permission::TOOL])
-        );
-        assert!(
-            asks.windows(2)
-                .any(|w| w == ["--permission-mode", "default"])
-        );
-        assert!(!asks.iter().any(|a| a == "--disallowedTools"));
-        assert!(
-            asks.windows(2)
-                .any(|w| w == ["--append-system-prompt", CHART_HINT])
-        );
-        // A `.cmd` CLI on Windows rejects arguments with line breaks.
-        assert!(asks.iter().all(|a| !a.contains(['\n', '\r'])));
-        assert!(next.ends_with(&["resume".into(), "t1".into(), "-".into()]));
-        assert!(check_model("--dangerous").is_err());
-        assert!(check_model("claude-opus-5-5[1m]").is_ok());
-    }
-
-    #[test]
-    fn claude_reports_unconnected_mcp_servers_and_retries() {
-        let claude = |l: &str| parse(ProviderKind::ClaudeCode, l);
-        assert_eq!(
-            claude(
-                r#"{"type":"system","subtype":"init","session_id":"s1","mcp_servers":[{"name":"ok","status":"connected"},{"name":"slow","status":"pending"},{"name":"bad","status":"failed"}]}"#
-            ),
-            [
-                Parsed::Session("s1".into()),
-                Parsed::Ready(vec!["slow".into(), "bad".into()])
-            ]
-        );
-        assert_eq!(
-            claude(
-                r#"{"type":"system","subtype":"api_retry","attempt":1,"error_status":529,"error":"overloaded"}"#
-            ),
-            [Parsed::Retry("overloaded, 529".into())]
-        );
-        assert_eq!(
-            claude(r#"{"type":"system","subtype":"api_retry","error_status":null}"#),
-            [Parsed::Retry("connection failed".into())]
-        );
-    }
-
-    #[test]
-    fn claude_stream_json_is_parsed() {
-        let lines = [
-            r#"{"type":"system","subtype":"init","session_id":"s1","cwd":"/x"}"#,
-            r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}"#,
-            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hel"}}}"#,
-            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"/x/notes.txt"}},{"type":"tool_use","name":"mcp__dbhub__execute_sql","input":{}}]}}"#,
-            r#"{"type":"assistant","parent_tool_use_id":"t9","message":{"content":[{"type":"tool_use","name":"Read","input":{}}]}}"#,
-            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour","utilization":0.42,"resetsAt":1700000000}}"#,
-            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"overage","utilization":0.9}}"#,
-            r#"{"type":"result","subtype":"success","is_error":false,"result":"hello","session_id":"s1"}"#,
-            r#"{"type":"result","subtype":"error_max_turns","is_error":true,"errors":["too many turns"],"session_id":"s1"}"#,
-            "not json",
+    #[tokio::test]
+    async fn revert_and_fork_go_back_to_a_reply_or_restart_with_a_recap() {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join("db")).await.unwrap();
+        let dir = data.path();
+        let msg = |role: &str, text: &str, id: Option<&str>| Message {
+            role: role.into(),
+            text: text.into(),
+            turn_id: id.map(Into::into),
+            ..Default::default()
+        };
+        let mut c = chat(ProviderKind::ClaudeCode, Some("s1"), "");
+        c.messages = vec![
+            msg("user", "one", Some("u1")),
+            msg("assistant", "1", Some("a1")),
+            msg("user", "two", Some("u2")),
+            msg("assistant", "2", Some("a2")),
         ];
-        let got: Vec<Parsed> = lines
-            .iter()
-            .flat_map(|l| parse(ProviderKind::ClaudeCode, l))
-            .collect();
+        save(dir, &c).unwrap();
+
+        // Claude: resume up to the reply and fork; no process runs, so no files came back.
+        let r = revert(&store, dir, &c.id, None, 1).await.unwrap();
+        assert_eq!(r.chat.messages.len(), 2);
         assert_eq!(
-            got,
-            vec![
-                Parsed::Session("s1".into()),
-                Parsed::Ready(vec![]),
-                Parsed::Break,
-                Parsed::Text("hel".into()),
-                Parsed::Step(Step {
-                    kind: "read".into(),
-                    label: "Read notes.txt".into()
-                }),
-                Parsed::Step(Step {
-                    kind: "tool".into(),
-                    label: "Used execute_sql (dbhub)".into()
-                }),
-                Parsed::Limit(crate::usage::UsageLimit {
-                    used_percent: 42.0,
-                    window_duration_mins: Some(300),
-                    resets_at: Some(1_700_000_000),
-                }),
-                Parsed::Session("s1".into()),
-                Parsed::Final("hello".into()),
-                Parsed::Session("s1".into()),
-                Parsed::Failed("too many turns".into()),
-            ]
+            (r.chat.session.as_deref(), r.chat.resume_at.as_deref()),
+            (Some("s1"), Some("a1"))
         );
+        assert_eq!(r.files_restored, Some(false));
+        assert_eq!(get(dir, &c.id).unwrap(), r.chat);
+        assert!(
+            revert(&store, dir, &c.id, None, 0).await.is_err(),
+            "a user message"
+        );
+
+        // A fork is a new chat continuing from the reply; the original is unchanged. Full access
+        // was confirmed for the original only: the fork asks first.
+        let mut full = c.clone();
+        full.runtime_mode = RuntimeMode::FullAccess;
+        save(dir, &full).unwrap();
+        let f = fork(&store, dir, &c.id, None, 1).await.unwrap();
+        assert_eq!(f.runtime_mode, RuntimeMode::ApprovalRequired);
+        assert_eq!(
+            get(dir, &c.id).unwrap().runtime_mode,
+            RuntimeMode::FullAccess
+        );
+        save(dir, &c).unwrap();
+        assert_ne!(f.id, c.id);
+        assert_eq!((f.messages.len(), f.resume_at.as_deref()), (2, Some("a1")));
+        assert_eq!(f.title, "t (fork)");
+        assert_eq!(get(dir, &c.id).unwrap().messages.len(), 4);
+
+        // After a compaction, or without ids, the next message starts over with a recap.
+        let mut compacted = c.clone();
+        compacted.messages.push(Message {
+            role: "assistant".into(),
+            steps: vec![Step {
+                kind: COMPACT_STEP.into(),
+                label: "Compacted the conversation".into(),
+            }],
+            ..Default::default()
+        });
+        save(dir, &compacted).unwrap();
+        let r = revert(&store, dir, &c.id, None, 1).await.unwrap();
+        assert_eq!((r.chat.session, r.chat.resume_at), (None, None));
+
+        // Codex: a message sent while a reply ran belongs to its turn.
+        let mut x = chat(ProviderKind::Codex, Some("t1"), "");
+        x.messages = vec![
+            msg("user", "count", None),
+            msg("assistant", "1 2", Some("u3")),
+            msg("user", "stop", Some("u3")),
+            msg("assistant", "STEERED", Some("u3")),
+        ];
+        save(dir, &x).unwrap();
+        let e = revert(&store, dir, &x.id, None, 1).await.unwrap_err();
+        assert!(e.to_string().contains("end of that reply"), "{e}");
+        // The last reply: nothing later to drop, so Codex is not asked.
+        assert_eq!(
+            revert(&store, dir, &x.id, None, 3)
+                .await
+                .unwrap()
+                .chat
+                .messages
+                .len(),
+            4
+        );
+
+        // A later reply without its id (a failed turn): Codex cannot be cut there, so the
+        // thread is dropped for a recap instead of keeping what came after.
+        let mut y = chat(ProviderKind::Codex, Some("t2"), "");
+        y.messages = vec![
+            msg("user", "one", None),
+            msg("assistant", "1", Some("v1")),
+            msg("user", "two", None),
+            msg("assistant", "failed", None),
+            msg("user", "three", None),
+            msg("assistant", "3", Some("v3")),
+        ];
+        save(dir, &y).unwrap();
+        let f = fork(&store, dir, &y.id, None, 1).await.unwrap();
+        assert_eq!((f.messages.len(), f.session), (2, None));
+        let r = revert(&store, dir, &y.id, None, 1).await.unwrap();
+        assert_eq!((r.chat.messages.len(), r.chat.session), (2, None));
+
+        // Claude: without the later message's id its file checkpoint is unknown.
+        let mut z = chat(ProviderKind::ClaudeCode, Some("s2"), "");
+        z.messages = vec![
+            msg("user", "one", Some("w1")),
+            msg("assistant", "1", Some("b1")),
+            msg("user", "two", None),
+            msg("assistant", "2", Some("b2")),
+        ];
+        save(dir, &z).unwrap();
+        let r = revert(&store, dir, &z.id, None, 1).await.unwrap();
+        assert_eq!(r.files_restored, Some(false));
+        assert_eq!(r.chat.resume_at.as_deref(), Some("b1"));
     }
 
-    #[test]
-    fn codex_json_is_parsed() {
-        let lines = [
-            r#"{"type":"thread.started","thread_id":"t1"}"#,
-            r#"{"type":"item.started","item":{"id":"i1","type":"command_execution","command":"cat notes.txt","status":"in_progress"}}"#,
-            r#"{"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"120"}}"#,
-            r#"{"type":"item.completed","item":{"id":"i3","type":"file_change","changes":[{"path":"/x/a.md","kind":"update"}]}}"#,
-            r#"{"type":"turn.failed","error":{"message":"usage limit"}}"#,
-        ];
-        let got: Vec<Parsed> = lines
-            .iter()
-            .flat_map(|l| parse(ProviderKind::Codex, l))
-            .collect();
-        assert_eq!(
-            got,
-            vec![
-                Parsed::Session("t1".into()),
-                Parsed::Step(Step {
-                    kind: "command".into(),
-                    label: "Ran cat notes.txt".into()
-                }),
-                Parsed::Text("120\n\n".into()),
-                Parsed::Step(Step {
-                    kind: "edit".into(),
-                    label: "Edited a.md".into()
-                }),
-                Parsed::Failed("usage limit".into()),
-            ]
+    #[tokio::test]
+    async fn rename_and_steer_check_their_input() {
+        let data = tempfile::tempdir().unwrap();
+        let c = chat(ProviderKind::ClaudeCode, None, "");
+        save(data.path(), &c).unwrap();
+        let r = rename(data.path(), &c.id, None, "  Budget review ")
+            .await
+            .unwrap();
+        assert_eq!(get(data.path(), &c.id).unwrap().title, "Budget review");
+        assert_eq!(r.title, "Budget review");
+        assert!(
+            rename(data.path(), &c.id, None, "two\nlines")
+                .await
+                .is_err()
         );
+        assert!(rename(data.path(), &c.id, None, "  ").await.is_err());
+        assert_eq!(
+            steer(&c.id, "more").await.unwrap_err().code(),
+            Error::NotRunning.code()
+        );
+        assert!(steer(&c.id, " ").await.is_err());
     }
 
     #[test]
@@ -1606,8 +1503,12 @@ mod tests {
             Some(folder_s),
         )
         .unwrap();
-        assert_eq!(get_memory(data.path(), &c.id).unwrap().content, "");
-        set_memory(data.path(), &c.id, "Use metric units.").unwrap();
+        let read = get_memory(data.path(), &c.id).unwrap();
+        assert_eq!(read.content, "");
+        set_memory(data.path(), &c.id, &read, "Use metric units.").unwrap();
+        // Text read before that save is stale now, and would overwrite it.
+        let stale = set_memory(data.path(), &c.id, &read, "Use imperial units.").unwrap_err();
+        assert!(matches!(stale, Error::Conflict(_)), "{stale:?}");
         let canon = folder.path().canonicalize().unwrap();
         assert_eq!(
             std::fs::read_to_string(canon.join("CLAUDE.md")).unwrap(),
@@ -1622,14 +1523,25 @@ mod tests {
             Some(folder_s),
         )
         .unwrap();
-        set_memory(data.path(), &x.id, "codex").unwrap();
+        // CLAUDE.md as read for the Claude chat never lands in the Codex chat's AGENTS.md.
+        let claude = get_memory(data.path(), &c.id).unwrap();
+        let other = set_memory(data.path(), &x.id, &claude, "codex").unwrap_err();
+        assert!(matches!(other, Error::Conflict(_)), "{other:?}");
+        assert!(!canon.join("AGENTS.md").exists());
+        set_memory(
+            data.path(),
+            &x.id,
+            &get_memory(data.path(), &x.id).unwrap(),
+            "codex",
+        )
+        .unwrap();
         assert!(canon.join("AGENTS.md").is_file());
-        assert!(set_memory(data.path(), &c.id, &"x".repeat(300 * 1024)).is_err());
+        assert!(set_memory(data.path(), &c.id, &claude, &"x".repeat(300 * 1024)).is_err());
         #[cfg(unix)]
         {
             std::fs::remove_file(canon.join("CLAUDE.md")).unwrap();
             std::os::unix::fs::symlink("/etc/hostname", canon.join("CLAUDE.md")).unwrap();
-            assert!(set_memory(data.path(), &c.id, "x").is_err());
+            assert!(set_memory(data.path(), &c.id, &claude, "x").is_err());
         }
     }
 
@@ -1659,6 +1571,21 @@ mod tests {
         assert_eq!(get(dir.path(), &c.id).unwrap(), c);
         assert_eq!(list(dir.path())[0].id, c.id);
         assert!(get(dir.path(), "../x").is_err());
+        // Another spelling of the same id is refused (the same file on macOS and Windows).
+        for other in [
+            c.id.to_uppercase(),
+            format!("{{{}}}", c.id),
+            c.id.replace('-', ""),
+        ] {
+            assert_eq!(get(dir.path(), &other).unwrap_err().code(), "INVALID_INPUT");
+        }
+        // Saves leave no temporary files behind.
+        save(dir.path(), &c).unwrap();
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            2,
+            "files/ and the chat"
+        );
         assert!(
             create(
                 dir.path(),
@@ -1718,92 +1645,82 @@ mod tests {
         assert!(get(data.path(), &c.id).unwrap().messages.is_empty());
     }
 
-    /// A stand-in for Claude's stream-json mode: each reply is its process id and some flags.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_claude_process_serves_messages_until_something_changes() {
-        use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn a_new_chat_comes_with_its_settings_or_not_at_all() {
         let data = tempfile::tempdir().unwrap();
-        let folder = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let home = home.path().to_str();
-        let bin = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(bin.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let exe = bin.path().join("claude");
-        crate::provider::write_script(
-            &exe,
-            r#"#!/bin/sh
-flags=
-for a in "$@"; do case "$a" in --resume|--strict-mcp-config) flags="$flags $a" ;; esac; done
-while read -r line; do
-  case "$line" in *hang*) sleep 60 ;; esac
-  echo '{"type":"system","subtype":"init","session_id":"s1"}'
-  case "$line" in
-    *fail*) echo '{"type":"result","subtype":"error","is_error":true,"result":"nope"}' ;;
-    *) echo "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"$$$flags\"}" ;;
-  esac
-done
-"#,
-        );
-        let trusted = crate::provider::verify_executable(&exe).unwrap();
-        let store = Store::open(&data.path().join("db")).await.unwrap();
-        let path = trusted.path.to_str().unwrap();
-        store
-            .upsert_profile(
-                ProviderKind::ClaudeCode,
-                "Claude Code",
-                path,
-                &trusted.fingerprint,
-            )
-            .await
-            .unwrap();
-        let dir = data.path();
-        let c = create(
-            dir,
-            &dir.join("files"),
+        let files = data.path().join("files");
+        let c = create_with(
+            data.path(),
+            &files,
             ProviderKind::ClaudeCode,
             None,
             "",
-            folder.path().to_str(),
+            None,
+            "high",
+            true,
         )
         .unwrap();
-        let ask = async |text: &str, cancel: &CancellationToken| {
-            let chat = send(&store, dir, &c.id, home, text, &[], cancel, |_| {})
-                .await
-                .unwrap();
-            chat.messages.last().unwrap().clone()
-        };
-        let go = CancellationToken::new();
-        let pid = |m: &Message| m.text.split(' ').next().unwrap().to_owned();
+        assert_eq!((c.effort.as_str(), c.mcp_off), ("high", true));
+        assert_eq!(get(data.path(), &c.id).unwrap(), c);
+        // An effort the CLI would refuse: no chat is left.
+        let bad = create_with(
+            data.path(),
+            &files,
+            ProviderKind::ClaudeCode,
+            None,
+            "",
+            None,
+            "--x",
+            false,
+        );
+        assert!(bad.is_err());
+        assert_eq!(list(data.path()).len(), 1);
+    }
 
-        let first = ask("one", &go).await;
-        assert!(!pid(&first).is_empty() && !first.text.contains("--resume"));
-        assert_eq!(pid(&ask("two\nlines", &go).await), pid(&first));
+    #[test]
+    fn finds_files_for_mentions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src/deep")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/x")).unwrap();
+        std::fs::create_dir_all(root.join("Target/x")).unwrap();
+        std::fs::write(root.join("App.tsx"), "").unwrap();
+        std::fs::write(root.join("src/deep/app.rs"), "").unwrap();
+        std::fs::write(root.join("node_modules/x/app.js"), "").unwrap();
+        std::fs::write(root.join("Target/x/app.o"), "").unwrap();
+        let folder = root.to_str().unwrap();
+        assert_eq!(
+            find_files(folder, "APP").unwrap(),
+            ["App.tsx", "src/deep/app.rs"],
+            "shallow first, any case, skipped folders left out"
+        );
+        assert_eq!(find_files(folder, "").unwrap().len(), 2);
+        assert_eq!(
+            find_files(folder, "src\\deep").unwrap(),
+            ["src/deep/app.rs"]
+        );
+        assert!(find_files("relative", "a").is_err());
+        assert!(find_files(folder, &"a".repeat(201)).is_err());
+    }
 
-        // Another setting or edited instructions: a new process that continues the session.
-        set_mcp_off(dir, &c.id, true).unwrap();
-        let off = ask("three", &go).await;
-        assert_ne!(pid(&off), pid(&first));
-        assert!(off.text.contains("--strict-mcp-config") && off.text.contains("--resume"));
-        set_memory(dir, &c.id, "Use metric units.").unwrap();
-        let memory = ask("four", &go).await;
-        assert_ne!(pid(&memory), pid(&off));
-
-        // A failed or stopped reply does not leave its process waiting.
-        assert!(ask("fail", &go).await.error.unwrap().contains("nope"));
-        assert!(!IDLE.lock().unwrap().contains_key(&c.id));
-        let stop = CancellationToken::new();
-        let (stopped, ()) = tokio::join!(ask("hang", &stop), async {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            stop.cancel();
-        });
-        assert!(stopped.error.unwrap().contains("Stopped"));
-        assert!(!IDLE.lock().unwrap().contains_key(&c.id));
-
-        let last = ask("five", &go).await;
-        assert!(IDLE.lock().unwrap().contains_key(&c.id));
-        close_idle(Some(&c.id));
-        assert_ne!(pid(&ask("six", &go).await), pid(&last));
-        close_idle(Some(&c.id));
+    #[test]
+    fn skill_mentions_are_dollar_words() {
+        assert_eq!(
+            skill_mentions("$tdd then $pdf, $tdd and $ $5 cost$x $a/b"),
+            ["tdd", "pdf", "5"]
+        );
+        // Every word is a candidate; which are Skills is known only against the installed ones.
+        assert_eq!(
+            skill_mentions("$10 $20 $30 $40 $50 $HOME $myskill").len(),
+            7
+        );
+        assert_eq!(
+            skill_mentions(r#"Use ($tdd), "$pdf" or '$docx'."#),
+            ["tdd", "pdf", "docx"]
+        );
+        assert_eq!(
+            skill_mentions("Run `echo $tdd` then\n```sh\nexport $pdf\n```\nand $docx"),
+            ["docx"]
+        );
     }
 }

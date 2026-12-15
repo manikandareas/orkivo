@@ -4,9 +4,24 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { api, errorMessage, PROVIDERS, type Account, type ProviderKind } from "@/ipc";
+import { api, type AccountStatus, errorMessage, PROVIDERS, type Account, type ProviderKind } from "@/ipc";
 import { ModelSelect } from "@/ModelSelect";
 import { docsOf, SignInPanel } from "@/Onboarding";
+
+/** Whether a Codex login is signed in and its plan, as Codex's app-server reports it. */
+function CodexSignedIn({ accountId, refresh }: { accountId: string; refresh: number }) {
+  const [status, setStatus] = useState<AccountStatus | null>(null);
+  useEffect(() => {
+    if (!refresh) return;
+    let live = true;
+    api.accountStatus(accountId).then((s) => { if (live) setStatus(s); }, () => { if (live) setStatus(null); });
+    return () => { live = false; };
+  }, [accountId, refresh]);
+  if (!status) return null;
+  return status.signedIn
+    ? <Badge variant="secondary">signed in{status.plan ? ` · ${status.plan}` : ""}</Badge>
+    : <Badge variant="outline">not signed in</Badge>;
+}
 
 export const selectClass = "h-8 border border-input bg-background px-2 text-sm";
 
@@ -22,6 +37,12 @@ export function Accounts({ providerSetup }: { providerSetup?: ReactNode }) {
   // The provider's own sign-in for one account; its output carries the link and any code prompt.
   const [signIn, setSignIn] = useState<{ account: Account; lines: string[] } | null>(null);
   const cancelled = useRef(false);
+  // Each Codex account's status is read again only after its own sign-in ended.
+  const [checked, setChecked] = useState<Record<string, number>>({});
+  // A sign-in still running when the page closes would hold the provider's one sign-in slot.
+  const running = useRef<ProviderKind | null>(null);
+  useEffect(() => { running.current = signIn?.account.providerKind ?? null; });
+  useEffect(() => () => { if (running.current) void api.setupCancel(running.current); }, []);
 
   const reload = () => api.listAccounts().then(setItems, (e) => setError(errorMessage(e)));
   useEffect(() => void reload(), []);
@@ -38,7 +59,10 @@ export function Accounts({ providerSetup }: { providerSetup?: ReactNode }) {
       (line) => setSignIn((s) => s && { ...s, lines: [...s.lines, line].slice(-50) }))
       .then(() => setNote(`Signed in to ${account.name}.`),
         (e) => { if (!cancelled.current) setError(`Sign-in didn't finish: ${errorMessage(e)}`); })
-      .finally(() => setSignIn(null));
+      .finally(() => {
+        setSignIn(null);
+        setChecked((c) => ({ ...c, [account.id]: (c[account.id] ?? 1) + 1 }));
+      });
   };
   const cancelSignIn = () => {
     if (!signIn) return;
@@ -96,7 +120,7 @@ export function Accounts({ providerSetup }: { providerSetup?: ReactNode }) {
           {signIn && (
             <div role="region" aria-label={`Sign in to ${signIn.account.name}`} className="mt-4 border-t pt-4">
               <p className="mb-2 text-sm font-medium">Signing in to {signIn.account.name}</p>
-              <SignInPanel docs={docsOf(signIn.account.providerKind)} lines={signIn.lines}
+              <SignInPanel docs={docsOf(signIn.account.providerKind)} lines={signIn.lines} codeEntry={signIn.account.providerKind !== "codex"}
                 onCode={(code) => void api.providerLoginInput(signIn.account.providerKind, code).catch((e) => setError(errorMessage(e)))}
                 onCancel={cancelSignIn} />
             </div>
@@ -124,6 +148,7 @@ export function Accounts({ providerSetup }: { providerSetup?: ReactNode }) {
                     <li key={a.id} className="flex flex-wrap items-center gap-2 border bg-card p-2">
                       <span className="font-medium">{a.name}</span>
                       {a.isDefault && <Badge variant="secondary">default</Badge>}
+                      {a.providerKind === "codex" && <CodexSignedIn accountId={a.id} refresh={checked[a.id] ?? 1} />}
                       <span className="mr-auto break-all font-mono text-xs text-muted-foreground">{a.configDir}</span>
                       <Button size="sm" variant="outline" disabled={!!signIn} onClick={() => startSignIn(a)}>
                         <LogIn aria-hidden /> Sign in

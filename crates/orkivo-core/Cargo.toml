@@ -29,6 +29,14 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# libproc (proc_listallpids, proc_pidinfo) for the engine's process tree (ADR 0024).
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Job Object for provider engines (ADR 0024): ends the CLI and every tool it started.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
 [dev-dependencies]
 tempfile = "3"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util"] }

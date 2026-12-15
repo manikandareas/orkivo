@@ -1,0 +1,10 @@
+{"type": "transcript_start", "provider": "codex", "protocol": "codex.app-server", "version": "0.177.4", "scenario": "resume_failed", "note": "Hand-written from frames seen with codex-cli 0.177.4 on 2026-12-14; ids and paths replaced."}
+{"type": "expect_outbound", "frame": {"id": 1, "method": "thread/resume", "params": {"threadId": "t9", "cwd": "/data/chat", "excludeTurns": true}}}
+{"type": "emit_inbound", "frame": {"id": 1, "result": {"thread": {"id": "t9"}, "model": "gpt-6.2-sol", "modelProvider": "openai"}}}
+{"type": "expect_outbound", "frame": {"id": 2, "method": "turn/start", "params": {"approvalPolicy": "on-request", "approvalsReviewer": "auto_review", "sandboxPolicy": {"type": "workspaceWrite"}, "threadId": "t9", "input": [{"type": "text", "text": "Again"}], "cwd": "/data/chat", "summary": "auto", "model": "gpt-6.2-sol", "collaborationMode": {"mode": "default", "settings": {"model": "gpt-6.2-sol"}}}}}
+{"type": "emit_inbound", "frame": {"id": 2, "result": {"turn": {"id": "u2", "status": "inProgress"}}}}
+{"type": "emit_inbound", "frame": {"method": "error", "params": {"threadId": "t9", "turnId": "u2", "error": {"message": "Reconnecting"}, "willRetry": true}}}
+{"type": "emit_inbound", "frame": {"method": "turn/completed", "params": {"threadId": "t9", "turn": {"id": "u2", "status": "failed", "error": {"message": "You've hit your usage limit."}, "items": []}}}}
+{"type": "expect_outbound", "frame": {"id": 3, "method": "turn/start", "params": {"approvalPolicy": "on-request", "approvalsReviewer": "auto_review", "sandboxPolicy": {"type": "workspaceWrite"}, "threadId": "t9", "input": [{"type": "text", "text": "Once more"}], "cwd": "/data/chat", "summary": "auto", "model": "gpt-6.2-sol", "collaborationMode": {"mode": "default", "settings": {"model": "gpt-6.2-sol"}}}}}
+{"type": "emit_inbound", "frame": {"id": 3, "result": {"turn": {"id": "u3", "status": "inProgress"}}}}
+{"type": "emit_inbound", "frame": {"method": "turn/completed", "params": {"threadId": "t9", "turn": {"id": "u3", "status": "completed", "error": null, "items": []}}}}

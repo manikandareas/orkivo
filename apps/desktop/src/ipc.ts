@@ -12,7 +12,9 @@ export type ErrorCode =
   | "STORAGE"
   | "IO"
   | "CREDENTIAL_STORE_UNAVAILABLE"
-  | "BUSY";
+  | "BUSY"
+  /** The CLI is older than Orkivo supports (docs/provider-engine.md §14): offer the update. */
+  | "UNSUPPORTED";
 
 export interface IpcError {
   code: ErrorCode;
@@ -69,10 +71,22 @@ export interface Account {
   isDefault: boolean;
 }
 /** A chat (ADR 0020): one provider CLI run per message, with the account's login. */
-export interface ChatStep { kind: "read" | "edit" | "search" | "web" | "command" | "tool"; label: string }
+export interface ChatStep { kind: "read" | "edit" | "search" | "web" | "command" | "tool" | "compact"; label: string }
 /** Claude only: where the time before a reply's first output went. */
 export interface ChatWait { startMs: number; modelMs: number; mcp: string[]; retries: number; reason: string | null }
-export interface ChatMsg { role: "user" | "assistant"; text: string; steps: ChatStep[]; error: string | null; attachments?: string[]; wait?: ChatWait }
+/** How much a chat's agent may do without asking (ADR 0024); Codex chats follow it. */
+export type RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
+/** Whether a login is signed in (no email: Orkivo shows only the kind of login and the plan). */
+export interface AccountStatus { signedIn: boolean; kind: string | null; plan: string | null }
+/** A command or task still running for a chat; `id` stops it. */
+export type ChatTask = { id: string; label: string };
+/** Tokens one reply used (Codex reports them). */
+export interface TokenUsage { input: number; cachedInput: number; output: number; reasoning: number }
+export interface ChatMsg { role: "user" | "assistant"; text: string; steps: ChatStep[]; error: string | null; attachments?: string[]; wait?: ChatWait; usage?: TokenUsage;
+  /** Where the provider can revert or fork to (Codex turn id, Claude message uuid). */
+  turnId?: string;
+  /** The user stopped this reply: it ended early, nothing failed. */
+  stopped?: boolean }
 export interface CliChat {
   id: string;
   provider: ProviderKind;
@@ -81,8 +95,16 @@ export interface CliChat {
   folder: string;
   title: string;
   session: string | null;
+  /** Claude: the message the next start resumes at, after going back or a fork. */
+  resumeAt?: string | null;
   /** Claude replies skip the account's MCP servers. */
   mcpOff?: boolean;
+  /** Missing in chats saved before ADR 0024: "approval-required". */
+  runtimeMode?: RuntimeMode;
+  /** Reasoning effort; "" or missing = the model's default. */
+  effort?: string;
+  /** The AI plans and changes nothing until this is off. */
+  plan?: boolean;
   updatedAt: number;
   messages: ChatMsg[];
 }
@@ -93,14 +115,24 @@ export type CliChatEvent =
   | { kind: "waiting"; text: string | null }
   | { kind: "step"; step: ChatStep }
   /** The AI asks to do something; answer with `chatPermission`. */
-  | { kind: "permission"; id: string; tool: string; step: ChatStep; detail: string; questions?: AgentQuestion[] };
+  | { kind: "permission"; id: string; tool: string; step: ChatStep; detail: string; questions?: AgentQuestion[] }
+  /** A message sent with `chatSteer` reached the AI: the reply so far ends, the message follows, a new reply starts. */
+  | { kind: "steer"; text: string };
+/** An MCP server of the chat's running CLI and its state as the CLI names it. */
+export interface McpServerStatus { name: string; status: string }
 /** One question of Claude's AskUserQuestion tool. */
 export interface AgentQuestion { question: string; header?: string; multiSelect?: boolean; options?: { label: string; description?: string }[] }
-export interface DbhubTarget {
+/** One provider login: an Orkivo account, or (accountId null) the provider's own default login. */
+export interface Login {
   provider: ProviderKind;
   /** null = the provider's default login. */
   accountId: string | null;
 }
+export type DbhubTarget = Login;
+/** One string per login, e.g. a map key or a select value. */
+export const loginKey = (l: Login) => `${l.provider}/${l.accountId ?? ""}`;
+/** The last part of a file or folder path, with either separator. */
+export const baseName = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 export interface DbhubConnection {
   name: string;
   engine: string;
@@ -207,6 +239,9 @@ export interface ModelInfo {
   displayName: string;
   description: string | null;
   isDefault: boolean;
+  /** Reasoning effort levels the model offers; empty when the CLI lists none. */
+  efforts: { id: string; description: string | null }[];
+  defaultEffort: string | null;
 }
 
 /** configDir selects the provider home, and model becomes --model when provided. */
@@ -268,6 +303,15 @@ export const needsReconfirm = (e: unknown) =>
   isIpcError(e) && (e.code === "EXECUTABLE_CHANGED" || e.code === "EXECUTABLE_UNTRUSTED");
 
 export const errorMessage = (e: unknown) => (isIpcError(e) ? e.message : String(e));
+
+/** The CLI is older than Orkivo supports: updating it (its official installer) fixes that. */
+export const needsUpdate = (e: unknown) => isIpcError(e) && e.code === "UNSUPPORTED";
+
+/** Each CLI's official installer (macOS and Linux), as orkivo_core::setup::installer runs it; shown before it runs. */
+export const INSTALL_COMMAND: Record<ProviderKind, string> = {
+  claudeCode: "curl -fsSL https://claude.ai/install.sh | bash",
+  codex: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+};
 
 /** Provider failures in plain language, each with one next step. */
 /** Error text for people who do not use a terminal. */
@@ -414,6 +458,8 @@ export const api = {
     return invoke<void>("provider_login", { kind, accountId, onLine: ch });
   },
   providerLoginInput: (kind: ProviderKind, text: string) => invoke<void>("provider_login_input", { kind, text }),
+  /** A Codex login's sign-in state from its app-server; `accountId` null = Codex's own login. */
+  accountStatus: (accountId: string | null) => invoke<AccountStatus>("account_status", { accountId }),
   /** Opens a provider sign-in link (https, provider site only) in the default browser. */
   openLink: (url: string) => invoke<void>("open_link", { url }),
   openSignInPage: (url: string) => invoke<void>("open_sign_in_page", { url }),
@@ -476,8 +522,11 @@ export const api = {
   chatList: () => invoke<CliChatSummary[]>("chat_list"),
   chatGet: (id: string) => invoke<CliChat>("chat_get", { id }),
   /** `folder` null: a private empty folder for this chat. */
-  chatCreate: (provider: ProviderKind, accountId: string | null, model: string, folder: string | null) =>
-    invoke<CliChat>("chat_create", { provider, accountId, model, folder }),
+  /** Creates the chat with its settings in one step: if one fails, no chat is left behind. */
+  /** The chat's tab closed; the chat and what it left running are kept. */
+  chatClose: (id: string) => invoke<null>("chat_close", { id }),
+  chatCreate: (provider: ProviderKind, accountId: string | null, model: string, folder: string | null, settings: { effort?: string; mcpOff?: boolean } = {}) =>
+    invoke<CliChat>("chat_create", { provider, accountId, model, folder, effort: settings.effort ?? null, mcpOff: settings.mcpOff ?? null }),
   /** Resolves with the saved chat once the reply ends (also when it failed or was stopped). */
   /** `attachments`: absolute file paths, copied into the chat's private folder. */
   chatSend: (id: string, text: string, attachments: string[], onEvent: (e: CliChatEvent) => void) => {
@@ -486,22 +535,53 @@ export const api = {
     return invoke<CliChat>("chat_send", { id, text, attachments, onEvent: ch });
   },
   chatPickFiles: () => invoke<string[]>("chat_pick_files"),
+  /** Skills a chat of this account can invoke; `folder` adds Claude Code's project Skills there. */
+  chatSkills: (provider: ProviderKind, accountId: string | null, folder: string | null) =>
+    invoke<Skill[]>("chat_skills", { provider, accountId, folder }),
+  /** Files in `folder` whose path contains `query`, relative to it (at most 50). */
+  chatFiles: (folder: string, query: string) => invoke<string[]>("chat_files", { folder, query }),
   /** `answers` (question → answer) replies to AskUserQuestion. */
   chatPermission: (id: string, allow: boolean, answers?: Record<string, string>) => invoke<void>("chat_permission", { id, allow, answers: answers ?? null }),
   chatStop: (id: string) => invoke<void>("chat_stop", { id }),
+  /** Sends a message to the chat's running reply. */
+  chatSteer: (id: string, text: string) => invoke<void>("chat_steer", { id, text }),
+  /** Compacts the conversation in the provider, streamed like a reply. */
+  chatCompact: (id: string, onEvent: (e: CliChatEvent) => void) => {
+    const ch = new Channel<CliChatEvent>();
+    ch.onmessage = onEvent;
+    return invoke<CliChat>("chat_compact", { id, onEvent: ch });
+  },
+  /** Goes back to reply `index`; `filesRestored` (Claude) says whether its file changes were undone. */
+  chatRevert: (id: string, index: number) => invoke<{ chat: CliChat; filesRestored: boolean | null }>("chat_revert", { id, index }),
+  /** A new chat continuing from reply `index`. */
+  chatFork: (id: string, index: number) => invoke<CliChat>("chat_fork", { id, index }),
+  chatRename: (id: string, title: string) => invoke<CliChat>("chat_rename", { id, title }),
+  /** null while no CLI runs for the chat. */
+  chatMcpStatus: (id: string) => invoke<McpServerStatus[] | null>("chat_mcp_status", { id }),
+  chatMcpReconnect: (id: string, name: string) => invoke<void>("chat_mcp_reconnect", { id, name }),
   /** Preview URL of a page, image or PDF in a chat's folder (relative, or absolute inside it). */
   chatFilePreview: (id: string, path: string) => invoke<string>("chat_file_preview", { id, path }),
   /** The chat folder's CLAUDE.md / AGENTS.md: instructions every chat in that folder reads. */
   chatMemoryGet: (id: string) => invoke<{ file: string; content: string }>("chat_memory_get", { id }),
-  chatMemorySet: (id: string, content: string) => invoke<{ file: string; content: string }>("chat_memory_set", { id, content }),
+  /** `read`: the file and text the editor showed; refused if either changed since. */
+  chatMemorySet: (id: string, read: { file: string; content: string }, content: string) =>
+    invoke<{ file: string; content: string }>("chat_memory_set", { id, read, content }),
   /** Another account or provider for the chat; the conversation restarts there with a recap. */
   chatSetAccount: (id: string, provider: ProviderKind, accountId: string | null) =>
     invoke<CliChat>("chat_set_account", { id, provider, accountId }),
   chatSetModel: (id: string, model: string) => invoke<CliChat>("chat_set_model", { id, model }),
+  chatSetEffort: (id: string, effort: string) => invoke<CliChat>("chat_set_effort", { id, effort }),
+  chatSetPlan: (id: string, plan: boolean) => invoke<CliChat>("chat_set_plan", { id, plan }),
+  /** `confirm` must be true for "full-access", after the user confirmed it. */
+  chatSetMode: (id: string, mode: RuntimeMode, confirm = false) => invoke<CliChat>("chat_set_mode", { id, mode, confirm }),
   /** A system notification, only while Orkivo is not the active window; true when it was shown. */
   notifyAway: (title: string, body: string, target: string | null) =>
     invoke<boolean>("notify_away", { title, body, target }).catch(() => false),
   chatSetMcpOff: (id: string, off: boolean) => invoke<CliChat>("chat_set_mcp_off", { id, off }),
+  /** Background terminals (Codex) or tasks (Claude) the chat's AI left running. */
+  chatTasks: (id: string) => invoke<ChatTask[]>("chat_tasks", { id }),
+  /** Stops one task, or all of the chat's tasks when `taskId` is omitted. */
+  chatTaskStop: (id: string, taskId?: string) => invoke<void>("chat_task_stop", { id, taskId: taskId ?? null }),
   chatDelete: (id: string) => invoke<void>("chat_delete", { id }),
   // `sessionId`: inspect that pane's current folder instead of the workspace folder.
   /** Opens a workspace file (office, audio, video, HTML) in its default app, or reveals it in the file manager. */

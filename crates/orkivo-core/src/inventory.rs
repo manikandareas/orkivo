@@ -85,6 +85,9 @@ pub struct SkillItem {
     pub source: &'static str,
     /// Plugin id or workspace name; None for account Skills.
     pub origin: Option<String>,
+    /// Its `SKILL.md`; stays in the core (Codex invokes a Skill by this path).
+    #[serde(skip)]
+    pub path: PathBuf,
 }
 
 #[derive(Debug, Serialize)]
@@ -130,6 +133,17 @@ pub async fn installed(
     kind: ProviderKind,
     config_dir: Option<&str>,
 ) -> Result<Inventory> {
+    // Only Claude Code's project folder is verified; Codex project Skills are not listed yet.
+    inventory(store, kind, config_dir, kind == ProviderKind::ClaudeCode).await
+}
+
+/// The account's plugins and Skills; with `workspaces`, also every workspace's project Skills.
+async fn inventory(
+    store: &Store,
+    kind: ProviderKind,
+    config_dir: Option<&str>,
+    workspaces: bool,
+) -> Result<Inventory> {
     let caps = support(kind);
     require(kind, caps.skills)?;
     let dir = home(kind, config_dir)?;
@@ -153,23 +167,21 @@ pub async fn installed(
         Ok(p) => (p, None),
         Err(e) => (vec![], Some(e.to_string())),
     };
-    let projects: Vec<(String, PathBuf)> = store
-        .list_workspaces()
-        .await?
-        .into_iter()
-        .filter_map(|w| Some((w.name, PathBuf::from(w.root_path?))))
-        .collect();
+    let projects: Vec<(String, PathBuf)> = if workspaces {
+        store
+            .list_workspaces()
+            .await?
+            .into_iter()
+            .filter_map(|w| Some((w.name, PathBuf::from(w.root_path?))))
+            .collect()
+    } else {
+        vec![]
+    };
     let plugin_dirs: Vec<(String, PathBuf)> = plugins
         .iter()
         .filter_map(|p| Some((p.id.clone(), PathBuf::from(p.install_path.as_ref()?))))
         .collect();
     let skills_dir = dir.join("skills");
-    // Only Claude Code's project folder is verified; Codex project Skills are not listed yet.
-    let projects = if kind == ProviderKind::ClaudeCode {
-        projects
-    } else {
-        vec![]
-    };
     let skills = tokio::task::spawn_blocking(move || {
         let mut all = read_skills(&skills_dir, "account", None);
         // Codex ships built-in Skills in `skills/.system`.
@@ -199,6 +211,30 @@ pub async fn installed(
         plugins_error,
         skills,
     })
+}
+
+/// The Skills a chat of this account can invoke: the account's and its plugins', plus Claude
+/// Code's project Skills of the chat folder only (other workspaces' are not loaded there).
+pub async fn chat_skills(
+    store: &Store,
+    kind: ProviderKind,
+    config_dir: Option<&str>,
+    folder: Option<&str>,
+) -> Result<Vec<SkillItem>> {
+    // Without the workspaces' project Skills: they are not loaded there, and would take the
+    // room of the account's own in the limit.
+    let mut skills = inventory(store, kind, config_dir, false).await?.skills;
+    if kind == ProviderKind::ClaudeCode
+        && let Some(folder) = folder
+    {
+        let dir = crate::storage::validate_dir(folder)?.join(".claude/skills");
+        let project = tokio::task::spawn_blocking(move || read_skills(&dir, "project", None))
+            .await
+            .map_err(|_| Error::Io("skills task failed".into()))?;
+        skills.extend(project);
+    }
+    skills.truncate(MAX_SKILLS);
+    Ok(skills)
 }
 
 pub async fn available(
@@ -340,6 +376,10 @@ pub(crate) async fn cli_command(
     let mut cmd = tokio::process::Command::new(&exe.path);
     crate::no_window(cmd.as_std_mut());
     cmd.kill_on_drop(true);
+    // The default login is the provider's own folder (`home`), never one inherited from a shell.
+    for v in kind.cleared_env() {
+        cmd.env_remove(v);
+    }
     if let Some(d) = config_dir {
         cmd.env(kind.home_env(), d);
     }
@@ -415,28 +455,49 @@ fn parse_available(json: &[u8]) -> Result<Vec<AvailablePlugin>> {
     Ok(list.available)
 }
 
+/// The start of a file (8 KiB) as text, cut safely inside a character; `None` unless it is a
+/// regular file, since opening a FIFO would block for good.
+fn read_head(path: &Path) -> Option<String> {
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(8 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Skills in `dir`. An account's may link elsewhere (skill managers install them as links, and
+/// the CLIs follow them); a project's come with the folder, so each must stay inside it.
 fn read_skills(dir: &Path, source: &'static str, origin: Option<&str>) -> Vec<SkillItem> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return vec![];
     };
+    let root = (source == "project").then(|| dir.canonicalize().ok());
     let mut out: Vec<SkillItem> = entries
         .flatten()
-        .take(MAX_SKILLS)
         .filter_map(|e| {
-            let mut head = String::new();
-            std::fs::File::open(e.path().join("SKILL.md"))
-                .ok()?
-                .take(8 * 1024)
-                .read_to_string(&mut head)
-                .ok()?;
+            let path = e.path().join("SKILL.md");
+            if let Some(root) = &root {
+                let real = path.canonicalize().ok()?;
+                if !root.as_ref().is_some_and(|r| real.starts_with(r)) {
+                    return None;
+                }
+            }
+            let head = read_head(&path)?;
             Some(SkillItem {
                 name: frontmatter(&head, "name:")
                     .unwrap_or_else(|| e.file_name().to_string_lossy().into_owned()),
                 description: frontmatter(&head, "description:"),
                 source,
                 origin: origin.map(Into::into),
+                path,
             })
         })
+        .take(MAX_SKILLS)
         .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
@@ -445,6 +506,57 @@ fn read_skills(dir: &Path, source: &'static str, origin: Option<&str>) -> Vec<Sk
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_chats_skills_are_never_crowded_out_by_other_workspaces() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("db")).await.unwrap();
+        let skill = |dir: &Path, name: &str| {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::write(
+                dir.join(name).join("SKILL.md"),
+                format!("---\nname: {name}\n---\n"),
+            )
+            .unwrap();
+        };
+        let home = tmp.path().join("home");
+        skill(&home.join("skills"), "zz-mine");
+        let other = tmp.path().join("other");
+        for i in 0..MAX_SKILLS {
+            skill(&other.join(".claude/skills"), &format!("p{i}"));
+        }
+        store
+            .create_workspace(crate::storage::NewWorkspace {
+                name: "other".into(),
+                root_path: Some(other.to_string_lossy().into_owned()),
+                category: None,
+            })
+            .await
+            .unwrap();
+        let home = home.to_string_lossy().into_owned();
+        let chat = chat_skills(&store, ProviderKind::ClaudeCode, Some(&home), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            chat.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["zz-mine"]
+        );
+        // Settings still lists every workspace's project Skills.
+        let all = installed(&store, ProviderKind::ClaudeCode, Some(&home))
+            .await
+            .unwrap();
+        assert!(all.skills.iter().any(|s| s.source == "project"));
+    }
+
+    #[test]
+    fn a_frontmatter_value_loses_either_kind_of_quotes() {
+        let head = "---\nname: 'tdd'\ndescription: \"Test first\"\n---\nbody";
+        assert_eq!(frontmatter(head, "name:").as_deref(), Some("tdd"));
+        assert_eq!(
+            frontmatter(head, "description:").as_deref(),
+            Some("Test first")
+        );
+    }
 
     #[test]
     fn parses_cli_json_and_skills() {
@@ -483,6 +595,11 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[1].name, "grill-me");
         assert_eq!(got[1].description.as_deref(), Some("Ask hard questions"));
+        assert_eq!(got[1].path, s.join("SKILL.md"));
+        assert!(
+            !serde_json::to_string(&got[1]).unwrap().contains("SKILL.md"),
+            "skill path stays in the core"
+        );
         assert_eq!(
             (
                 got[0].name.as_str(),
@@ -492,6 +609,45 @@ mod tests {
             ("bare", "plugin", Some("p@m"))
         );
         assert!(read_skills(&tmp.path().join("missing"), "account", None).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_skills_stay_in_their_folder_and_special_files_are_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (skills, outside) = (tmp.path().join("skills"), tmp.path().join("outside"));
+        let skill = |dir: &Path, name: &str, text: &str| {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join("SKILL.md"), text).unwrap();
+        };
+        skill(&skills, "plain", "---\nname: plain\n---\n");
+        // A multibyte character across the 8 KiB cut still reads.
+        skill(
+            &skills,
+            "long",
+            &format!("---\nname: long\n---\n{}é", "x".repeat(8 * 1024 - 17)),
+        );
+        skill(&outside, "linked", "---\nname: linked\n---\n");
+        std::os::unix::fs::symlink(outside.join("linked"), skills.join("linked")).unwrap();
+        std::fs::create_dir(skills.join("fifo")).unwrap();
+        let fifo = skills.join("fifo/SKILL.md");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let names = |source| -> Vec<String> {
+            read_skills(&skills, source, None)
+                .into_iter()
+                .map(|s| s.name)
+                .collect()
+        };
+        // Returns at all: the FIFO is never opened.
+        assert_eq!(names("project"), ["long", "plain"]);
+        // An account's linked skill is its own choice (skill managers install links).
+        assert_eq!(names("account"), ["linked", "long", "plain"]);
     }
 
     #[tokio::test]
@@ -539,7 +695,7 @@ pub(crate) fn frontmatter(head: &str, key: &str) -> Option<String> {
         .find_map(|l| l.strip_prefix(key))
         .map(|v| {
             v.trim()
-                .trim_matches('"')
+                .trim_matches(|c| c == '"' || c == '\'')
                 .chars()
                 .take(MAX_DESCRIPTION)
                 .collect::<String>()
@@ -615,10 +771,8 @@ pub fn preview_skill(source_dir: &str) -> Result<SkillPreview> {
     if !files.iter().any(|f| f == Path::new("SKILL.md")) {
         return Err(Error::InvalidInput("the folder has no SKILL.md".into()));
     }
-    let mut skill_md = String::new();
-    std::fs::File::open(src.join("SKILL.md"))?
-        .take(8 * 1024)
-        .read_to_string(&mut skill_md)?;
+    let skill_md = read_head(&src.join("SKILL.md"))
+        .ok_or_else(|| Error::InvalidInput("SKILL.md cannot be read".into()))?;
     let description = frontmatter(&skill_md, "description:");
     Ok(SkillPreview {
         name,

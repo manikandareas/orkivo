@@ -1,0 +1,33 @@
+{"type": "transcript_start", "provider": "codex", "protocol": "codex.app-server", "version": "0.177.4", "scenario": "thread_ops", "note": "Hand-written from frames seen with codex-cli 0.177.4 on 2026-12-14 (P4 spike: steer, compact, fork, revert, name, MCP status); ids and paths replaced."}
+{"type": "expect_outbound", "frame": {"id": 1, "method": "thread/resume", "params": {"threadId": "t1", "cwd": "/data/chat", "excludeTurns": true}}}
+{"type": "emit_inbound", "frame": {"id": 1, "result": {"thread": {"id": "t1"}, "model": "gpt-6.2-sol"}}}
+{"type": "expect_outbound", "frame": {"id": 2, "method": "config/read", "params": {"cwd": "/data/chat"}}}
+{"type": "emit_inbound", "frame": {"id": 2, "result": {"config": {"model": "m"}, "origins": {}}}}
+{"type": "expect_outbound", "frame": {"id": 3, "method": "turn/start", "params": "<any>"}}
+{"type": "emit_inbound", "frame": {"id": 3, "result": {"turn": {"id": "u3", "status": "inProgress"}}}}
+{"type": "emit_inbound", "frame": {"method": "turn/started", "params": {"threadId": "t1", "turn": {"id": "u3", "status": "inProgress"}}}}
+{"type": "emit_inbound", "frame": {"method": "item/agentMessage/delta", "params": {"threadId": "t1", "turnId": "u3", "itemId": "m1", "delta": "1\n2\n"}}}
+{"type": "expect_outbound", "frame": {"id": 4, "method": "turn/steer", "params": {"threadId": "t1", "expectedTurnId": "u3", "input": [{"type": "text", "text": "Stop counting and reply with just: STEERED"}]}}}
+{"type": "emit_inbound", "frame": {"id": 4, "result": {"turnId": "u3"}}}
+{"type": "emit_inbound", "frame": {"method": "item/agentMessage/delta", "params": {"threadId": "t1", "turnId": "u3", "itemId": "m1", "delta": "3\n"}}}
+{"type": "emit_inbound", "frame": {"method": "item/started", "params": {"threadId": "t1", "turnId": "u3", "item": {"type": "userMessage", "id": "um2", "content": [{"type": "text", "text": "Stop counting and reply with just: STEERED", "text_elements": []}]}}}}
+{"type": "emit_inbound", "frame": {"method": "item/started", "params": {"threadId": "t1", "turnId": "u3", "item": {"type": "agentMessage", "id": "m2", "text": ""}}}}
+{"type": "emit_inbound", "frame": {"method": "item/agentMessage/delta", "params": {"threadId": "t1", "turnId": "u3", "itemId": "m2", "delta": "STEERED"}}}
+{"type": "emit_inbound", "frame": {"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u3", "status": "completed"}}}}
+{"type": "expect_outbound", "frame": {"id": 5, "method": "thread/compact/start", "params": {"threadId": "t1"}}}
+{"type": "emit_inbound", "frame": {"id": 5, "result": {}}}
+{"type": "emit_inbound", "frame": {"method": "turn/started", "params": {"threadId": "t1", "turn": {"id": "u4", "status": "inProgress"}}}}
+{"type": "emit_inbound", "frame": {"method": "item/started", "params": {"threadId": "t1", "turnId": "u4", "item": {"type": "contextCompaction", "id": "c1"}}}}
+{"type": "emit_inbound", "frame": {"method": "item/completed", "params": {"threadId": "t1", "turnId": "u4", "item": {"type": "contextCompaction", "id": "c1"}}}}
+{"type": "emit_inbound", "frame": {"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u4", "status": "completed"}}}}
+{"type": "expect_outbound", "frame": {"id": 6, "method": "thread/fork", "params": {"threadId": "t1", "cwd": "/data/chat", "excludeTurns": true, "beforeTurnId": "u2"}}}
+{"type": "emit_inbound", "frame": {"id": 6, "result": {"thread": {"id": "t2"}, "model": "gpt-6.2-sol"}}}
+{"type": "expect_outbound", "frame": {"id": 7, "method": "thread/revert", "params": {"threadId": "t1", "beforeTurnId": "u3"}}}
+{"type": "emit_inbound", "frame": {"id": 7, "result": {"thread": {"id": "t1", "turns": []}, "turnsBackwardsCursor": null, "itemsBackwardsCursor": null}}}
+{"type": "expect_outbound", "frame": {"id": 8, "method": "thread/name/set", "params": {"threadId": "t1", "name": "Budget review"}}}
+{"type": "emit_inbound", "frame": {"id": 8, "result": {}}}
+{"type": "emit_inbound", "frame": {"method": "thread/name/updated", "params": {"threadId": "t1", "threadName": "Budget review"}}}
+{"type": "expect_outbound", "frame": {"id": 9, "method": "mcpServerStatus/list", "params": {"detail": "toolsAndAuthOnly"}}}
+{"type": "emit_inbound", "frame": {"id": 9, "result": {"data": [{"name": "docs", "runtimeStatus": "connected", "tools": {}}, {"name": "db", "runtimeStatus": null, "tools": {}}], "nextCursor": null}}}
+{"type": "expect_outbound", "frame": {"id": 10, "method": "config/mcpServer/reload", "params": null}}
+{"type": "emit_inbound", "frame": {"id": 10, "result": {}}}

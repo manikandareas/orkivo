@@ -1,0 +1,24 @@
+{"type": "transcript_start", "provider": "codex", "protocol": "codex.app-server", "version": "0.177.4", "scenario": "turn_text", "note": "Hand-written from frames seen with codex-cli 0.177.4 on 2026-12-14; ids and paths replaced."}
+{"type": "expect_outbound", "frame": {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "orkivo", "title": "Orkivo", "version": "<any>"}, "capabilities": {"experimentalApi": true, "optOutNotificationMethods": ["turn/diff/updated", "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "process/outputDelta"]}}}}
+{"type": "emit_inbound", "frame": {"id": 1, "result": {"userAgent": "orkivo/0.177.4 (Mac OS 26.3.0; arm64)", "codexHome": "<codex home>", "platformFamily": "unix", "platformOs": "macos"}}}
+{"type": "expect_outbound", "frame": {"method": "initialized"}}
+{"type": "expect_outbound", "frame": {"id": 2, "method": "thread/start", "params": {"cwd": "/data/chat"}}}
+{"type": "emit_inbound", "frame": {"id": 2, "result": {"thread": {"id": "t1"}, "model": "gpt-6.3-astra", "modelProvider": "openai"}}}
+{"type": "expect_outbound", "frame": {"id": 3, "method": "config/read", "params": {"cwd": "/data/chat"}}}
+{"type": "emit_inbound", "frame": {"id": 3, "result": {"config": {"model": "gpt-6.3-astra"}, "origins": {}}}}
+{"type": "expect_outbound", "frame": {"id": 4, "method": "turn/start", "params": {"approvalPolicy": "untrusted", "approvalsReviewer": "user", "sandboxPolicy": {"type": "readOnly"}, "threadId": "t1", "input": [{"type": "text", "text": "Count the notes"}], "cwd": "/data/chat", "summary": "auto", "collaborationMode": {"mode": "default", "settings": {"model": "gpt-6.3-astra"}}}}}
+{"type": "emit_inbound", "frame": {"id": 4, "result": {"turn": {"id": "u1", "status": "inProgress"}}}}
+{"type": "emit_inbound", "frame": {"method": "turn/started", "params": {"threadId": "t1", "turn": {"id": "u1"}}}}
+{"type": "emit_inbound", "frame": {"method": "item/started", "params": {"threadId": "t1", "item": {"type": "agentMessage", "id": "m1", "text": ""}}}}
+{"type": "emit_inbound", "frame": {"method": "item/agentMessage/delta", "params": {"threadId": "t1", "itemId": "m1", "delta": "Let me "}}}
+{"type": "emit_inbound", "frame": {"method": "item/agentMessage/delta", "params": {"threadId": "t1", "itemId": "m1", "delta": "check."}}}
+{"type": "emit_inbound", "frame": {"method": "thread/tokenUsage/updated", "params": {"threadId": "t1", "turnId": "u1", "tokenUsage": {"last": {"inputTokens": 20915, "cachedInputTokens": 11136, "outputTokens": 62, "reasoningOutputTokens": 0, "totalTokens": 20977, "cacheWriteInputTokens": 0}, "total": {"inputTokens": 20915, "cachedInputTokens": 11136, "outputTokens": 62, "reasoningOutputTokens": 0, "totalTokens": 20977, "cacheWriteInputTokens": 0}, "modelContextWindow": 258400}}}}
+{"type": "emit_inbound", "frame": {"method": "item/started", "params": {"threadId": "t1", "item": {"type": "commandExecution", "id": "c1", "command": "/bin/zsh -lc 'ls notes'", "commandActions": [{"command": "ls notes", "type": "listFiles"}], "status": "inProgress"}}}}
+{"type": "emit_inbound", "frame": {"method": "item/started", "params": {"threadId": "t1", "item": {"type": "webSearch", "id": "w1", "query": "note counting"}}}}
+{"type": "emit_inbound", "frame": {"method": "item/started", "params": {"threadId": "t1", "item": {"type": "fileChange", "id": "f1", "changes": [{"path": "/data/chat/sum.md", "kind": "add"}], "status": "inProgress"}}}}
+{"type": "emit_inbound", "frame": {"method": "item/completed", "params": {"threadId": "t1", "item": {"type": "fileChange", "id": "f1", "changes": [{"path": "/data/chat/sum.md", "kind": "add"}], "status": "completed"}}}}
+{"type": "emit_inbound", "frame": {"method": "item/started", "params": {"threadId": "t1", "item": {"type": "agentMessage", "id": "m2", "text": ""}}}}
+{"type": "emit_inbound", "frame": {"method": "item/agentMessage/delta", "params": {"threadId": "t1", "itemId": "m2", "delta": "There are 3."}}}
+{"type": "emit_inbound", "frame": {"method": "thread/tokenUsage/updated", "params": {"threadId": "t1", "turnId": "u1", "tokenUsage": {"last": {"inputTokens": 21106, "cachedInputTokens": 20912, "outputTokens": 18, "reasoningOutputTokens": 5, "totalTokens": 21124, "cacheWriteInputTokens": 0}, "total": {"inputTokens": 21106, "cachedInputTokens": 20912, "outputTokens": 18, "reasoningOutputTokens": 5, "totalTokens": 21124, "cacheWriteInputTokens": 0}, "modelContextWindow": 258400}}}}
+{"type": "emit_inbound", "frame": {"method": "item/agentMessage/delta", "params": {"threadId": "other", "itemId": "x", "delta": "not this chat"}}}
+{"type": "emit_inbound", "frame": {"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u1", "status": "completed", "error": null, "items": []}}}}

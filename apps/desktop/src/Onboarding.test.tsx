@@ -64,6 +64,19 @@ test("confirms an installed tool, keeps the existing login and opens the project
   }));
 });
 
+test("the existing Codex login says whether Codex reports it signed in", async () => {
+  setup([missing("claudeCode"), found("codex", "/home/u/.codex")], {
+    account_status: (a) => (a.accountId === null ? { signedIn: false, kind: null, plan: null } : null),
+  });
+  const user = userEvent.setup();
+  render(<Onboarding onDone={() => {}} onError={() => {}} />);
+  await user.click(await screen.findByRole("checkbox", { name: /Codex/ }));
+  await waitFor(() => expect(calls).toContainEqual({ cmd: "confirm_executable", args: { kind: "codex" } }));
+  await user.click(screen.getByRole("button", { name: "Continue" }));
+  expect(await screen.findByRole("radio", { name: /Keep my existing login/ })).toHaveTextContent("Not signed in yet");
+  expect(calls).toContainEqual({ cmd: "account_status", args: { accountId: null } });
+});
+
 test("installs a missing tool only after the user sees the command, then signs in", async () => {
   setup([missing("claudeCode"), missing("codex")], { install_provider: () => found("claudeCode") });
   const user = userEvent.setup();

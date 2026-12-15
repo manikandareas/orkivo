@@ -1,0 +1,22 @@
+{"type": "transcript_start", "provider": "claudeCode", "protocol": "claude.stream-json+control", "version": "2.1.332", "scenario": "steer_compact", "note": "Hand-written from frames seen with Claude Code 2.1.332 on 2026-12-14 (P4 spike: a message queued while a reply runs, /compact); ids and paths replaced."}
+{"type":"expect_outbound","frame":{"type":"control_request","request_id":"o-1","request":{"subtype":"initialize","hooks":{}}}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"hook_started","hook_name":"SessionStart:startup"}}
+{"type":"emit_inbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"o-1","response":{"account":{"subscriptionType":"Claude Pro","apiProvider":"firstParty"},"claude_code_version":"2.1.332","current_permission_mode":"default","models":[],"commands":[]}}}}
+{"type":"expect_outbound","frame":{"type":"user","message":{"role":"user","content":"Count from 1 to 40"},"parent_tool_use_id":null}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"init","session_id":"s1","cwd":"/data/chat","mcp_servers":[]}}
+{"type":"emit_inbound","frame":{"type":"user","message":{"role":"user","content":"Count from 1 to 40"},"parent_tool_use_id":null,"session_id":"s1","uuid":"u1","isReplay":true}}
+{"type":"emit_inbound","frame":{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"1\n2\n"}},"session_id":"s1","parent_tool_use_id":null}}
+{"type":"expect_outbound","frame":{"type":"user","message":{"role":"user","content":"Stop counting and reply with just: STEERED"},"parent_tool_use_id":null}}
+{"type":"emit_inbound","frame":{"type":"assistant","parent_tool_use_id":null,"session_id":"s1","uuid":"a1","message":{"role":"assistant","content":[{"type":"text","text":"1\n2\n"}]}}}
+{"type":"emit_inbound","frame":{"type":"result","subtype":"success","is_error":false,"result":"1\n2\n","session_id":"s1","uuid":"r1"}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"init","session_id":"s1","cwd":"/data/chat","mcp_servers":[]}}
+{"type":"emit_inbound","frame":{"type":"user","message":{"role":"user","content":"Stop counting and reply with just: STEERED"},"parent_tool_use_id":null,"session_id":"s1","uuid":"u2","isReplay":true}}
+{"type":"emit_inbound","frame":{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"STEERED"}},"session_id":"s1","parent_tool_use_id":null}}
+{"type":"emit_inbound","frame":{"type":"assistant","parent_tool_use_id":null,"session_id":"s1","uuid":"a2","message":{"role":"assistant","content":[{"type":"text","text":"STEERED"}]}}}
+{"type":"emit_inbound","frame":{"type":"result","subtype":"success","is_error":false,"result":"STEERED","session_id":"s1","uuid":"r2"}}
+{"type":"expect_outbound","frame":{"type":"user","message":{"role":"user","content":"/compact"},"parent_tool_use_id":null}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"status","status":"compacting","session_id":"s1"}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"status","status":null,"compact_result":"success","session_id":"s1"}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":33411,"post_tokens":12597},"session_id":"s1"}}
+{"type":"emit_inbound","frame":{"type":"user","message":{"role":"user","content":"<local-command-stdout>Compacted </local-command-stdout>"},"parent_tool_use_id":null,"session_id":"s1","uuid":"u3","isReplay":true}}
+{"type":"emit_inbound","frame":{"type":"result","subtype":"success","is_error":false,"result":"","session_id":"s1","uuid":"r3"}}

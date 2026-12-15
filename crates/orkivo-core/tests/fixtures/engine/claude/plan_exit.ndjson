@@ -1,0 +1,14 @@
+{"type": "transcript_start", "provider": "claudeCode", "protocol": "claude.stream-json+control", "version": "2.1.332", "scenario": "plan_exit", "note": "Hand-written from frames seen with Claude Code 2.1.332 on 2026-12-14; ids and paths replaced."}
+{"type":"expect_outbound","frame":{"type":"control_request","request_id":"o-1","request":{"subtype":"initialize","hooks":{}}}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"hook_started","hook_name":"SessionStart:startup"}}
+{"type":"emit_inbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"o-1","response":{"account":{"subscriptionType":"Claude Pro","apiProvider":"firstParty"},"claude_code_version":"2.1.332","current_permission_mode":"default","models":[],"commands":[]}}}}
+{"type":"expect_outbound","frame":{"type":"control_request","request_id":"o-2","request":{"subtype":"set_permission_mode","mode":"plan"}}}
+{"type":"emit_inbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"o-2","response":{"mode":"plan"}}}}
+{"type":"expect_outbound","frame":{"type":"user","message":{"role":"user","content":"Plan the summary"},"parent_tool_use_id":null}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"init","session_id":"s1","cwd":"/data/chat","mcp_servers":[],"permissionMode":"plan"}}
+{"type": "emit_inbound", "frame": {"type": "user", "message": {"role": "user", "content": "Plan the summary"}, "isReplay": true, "uuid": "echo-plan_exit-8", "session_id": "s1"}}
+{"type":"emit_inbound","frame":{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"1. Read notes\n2. Write sum.md"},"tool_use_id":"tu1"}}}
+{"type":"expect_outbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"r1","response":{"behavior":"allow","updatedInput":{"plan":"1. Read notes\n2. Write sum.md"},"updatedPermissions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}}}
+{"type":"emit_inbound","frame":{"type":"result","subtype":"success","is_error":false,"result":"Plan approved.","session_id":"s1"}}
+{"type":"expect_outbound","frame":{"type":"user","message":{"role":"user","content":"Do it"},"parent_tool_use_id":null}}
+{"type":"emit_inbound","frame":{"type":"result","subtype":"success","is_error":false,"result":"Done.","session_id":"s1"}}

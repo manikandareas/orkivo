@@ -1,0 +1,11 @@
+{"type":"transcript_start","provider":"codex","protocol":"codex.app-server","version":"0.177.4","scenario":"handshake_approval","note":"Written by hand from frames seen in the 2026-12-14 spike; personal data replaced."}
+{"type":"expect_outbound","frame":{"id":1,"method":"initialize","params":{"clientInfo":{"name":"orkivo","title":"Orkivo","version":"0.0.0"},"capabilities":{"experimentalApi":true,"optOutNotificationMethods":["turn/diff/updated"]}}}}
+{"type":"emit_inbound","frame":{"id":1,"result":{"userAgent":"orkivo/0.177.4 (Mac OS 26.3.0; arm64)","codexHome":"<codex home>","platformFamily":"unix","platformOs":"macos"}}}
+{"type":"expect_outbound","frame":{"method":"initialized"}}
+{"type":"expect_outbound","frame":{"id":2,"method":"account/read","params":{}}}
+{"type":"emit_inbound","frame":{"id":2,"result":{"account":{"type":"chatgpt","email":"<email>","planType":"prolite"},"requiresOpenaiAuth":true}}}
+{"type":"emit_inbound","frame":{"method":"turn/started","params":{"threadId":"t1","turn":{"id":"u1"}}}}
+{"type":"emit_inbound","frame":{"id":0,"method":"item/commandExecution/requestApproval","params":{"threadId":"t1","turnId":"u1","itemId":"exec-1","command":"/bin/zsh -lc \"printf x > denied.txt\"","reason":null,"startedAtMs":0}}}
+{"type":"expect_outbound","frame":{"id":0,"result":{"decision":"decline"}}}
+{"type":"expect_outbound","frame":{"id":3,"method":"thread/read","params":{"threadId":"nope"}}}
+{"type":"emit_inbound","frame":{"id":3,"error":{"code":-32600,"message":"thread not found"}}}

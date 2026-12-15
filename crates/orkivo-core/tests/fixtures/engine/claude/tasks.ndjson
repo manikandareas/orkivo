@@ -1,0 +1,25 @@
+{"type": "transcript_start", "provider": "claudeCode", "protocol": "claude.stream-json+control", "version": "2.1.332", "scenario": "tasks", "note": "Hand-written from frames seen with Claude Code 2.1.332 on 2026-12-14 (P3 spike: background Bash, stop_task, a reply Claude started when a task ended); ids and paths replaced."}
+{"type":"expect_outbound","frame":{"type":"control_request","request_id":"o-1","request":{"subtype":"initialize","hooks":{}}}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"hook_started","hook_name":"SessionStart:startup"}}
+{"type":"emit_inbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"o-1","response":{"account":{"subscriptionType":"Claude Pro","apiProvider":"firstParty"},"claude_code_version":"2.1.332","current_permission_mode":"default","models":[],"commands":[]}}}}
+{"type":"expect_outbound","frame":{"type":"user","message":{"role":"user","content":"Start the dev server and the build"},"parent_tool_use_id":null}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"init","session_id":"s1","cwd":"/data/chat","mcp_servers":[]}}
+{"type": "emit_inbound", "frame": {"type": "user", "message": {"role": "user", "content": "Start the dev server and the build"}, "isReplay": true, "uuid": "echo-tasks-6", "session_id": "s1"}}
+{"type":"emit_inbound","frame":{"type":"assistant","parent_tool_use_id":null,"session_id":"s1","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"npm run dev","run_in_background":true}}]}}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","run_id":"r1","task_type":"local_bash","description":"Run the dev server"}],"session_id":"s1"}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"task_started","task_id":"b1","tool_use_id":"tu1","description":"Run the dev server","is_backgrounded":true,"task_type":"local_bash","session_id":"s1"}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","run_id":"r1","task_type":"local_bash","description":"Run the dev server"},{"task_id":"b2","run_id":"r2","task_type":"local_bash","description":"Build"}],"session_id":"s1"}}
+{"type":"emit_inbound","frame":{"type":"result","subtype":"success","is_error":false,"result":"Both are running.","session_id":"s1"}}
+{"type":"expect_outbound","frame":{"type":"control_request","request_id":"<any>","request":{"subtype":"stop_task","task_id":"b1"}}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"task_updated","task_id":"b1","patch":{"status":"killed","end_time":1},"session_id":"s1"}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"task_notification","task_id":"b1","status":"stopped","summary":"Run the dev server","output_file":"/tmp/b1.output","session_id":"s1"}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b2","run_id":"r2","task_type":"local_bash","description":"Build"}],"session_id":"s1"}}
+{"type":"emit_inbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"t-1","response":{}}}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"task_updated","task_id":"b2","patch":{"status":"completed","end_time":2},"session_id":"s1"}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"task_notification","task_id":"b2","status":"completed","summary":"Background command \"Build\" completed (exit code 0)","output_file":"/tmp/b2.output","session_id":"s1"}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"background_tasks_changed","tasks":[],"session_id":"s1"}}
+{"type":"emit_inbound","frame":{"type":"system","subtype":"init","session_id":"s1","cwd":"/data/chat","mcp_servers":[]}}
+{"type":"emit_inbound","frame":{"type":"control_request","request_id":"r9","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"npm test"},"tool_use_id":"tu9"}}}
+{"type":"expect_outbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"r9","response":{"behavior":"deny","message":"The user declined this action in Orkivo.","interrupt":false}}}}
+{"type":"emit_inbound","frame":{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"The build finished."}},"session_id":"s1","parent_tool_use_id":null}}
+{"type":"emit_inbound","frame":{"type":"result","subtype":"success","is_error":false,"result":"The build finished.","session_id":"s1"}}
