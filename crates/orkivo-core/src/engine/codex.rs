@@ -1529,6 +1529,7 @@ mod tests {
             "\n",
             r#"{"type": "emit_inbound", "frame": {"id": 2, "result": {"turn": {"id": "u1"}}}}"#,
             "\n",
+            r#"{"type": "runtime_exit"}"#,
         ));
         let mut c = chat(None);
         let ended = tokio::time::timeout(

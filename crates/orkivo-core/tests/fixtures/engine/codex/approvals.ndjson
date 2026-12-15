@@ -15,4 +15,3 @@
 {"type": "emit_inbound", "frame": {"id": 4, "method": "item/commandExecution/requestApproval", "params": {"threadId": "other", "turnId": "u9", "itemId": "c9", "command": "rm -rf /", "startedAtMs": 0}}}
 {"type": "expect_outbound", "frame": {"id": 4, "result": {"decision": "decline"}}}
 {"type": "emit_inbound", "frame": {"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u1", "status": "completed", "error": null, "items": []}}}}
-{"type": "runtime_exit"}

@@ -11,4 +11,3 @@
 {"type": "expect_outbound", "frame": {"id": 3, "method": "turn/start", "params": {"approvalPolicy": "untrusted", "approvalsReviewer": "user", "sandboxPolicy": {"type": "readOnly"}, "threadId": "t1", "input": [{"type": "text", "text": "Do it"}], "cwd": "/data/chat", "summary": "auto", "effort": "high", "collaborationMode": {"mode": "default", "settings": {"model": "gpt-6.3-astra", "reasoning_effort": "high"}}}}}
 {"type": "emit_inbound", "frame": {"id": 3, "result": {"turn": {"id": "u2", "status": "inProgress"}}}}
 {"type": "emit_inbound", "frame": {"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u2", "status": "completed", "error": null, "items": []}}}}
-{"type": "runtime_exit"}

@@ -8,4 +8,3 @@
 {"type": "expect_outbound", "frame": {"id": 3, "method": "turn/start", "params": {"approvalPolicy": "on-request", "approvalsReviewer": "auto_review", "sandboxPolicy": {"type": "workspaceWrite"}, "threadId": "t9", "input": [{"type": "text", "text": "Once more"}], "cwd": "/data/chat", "summary": "auto", "model": "gpt-6.2-sol", "collaborationMode": {"mode": "default", "settings": {"model": "gpt-6.2-sol"}}}}}
 {"type": "emit_inbound", "frame": {"id": 3, "result": {"turn": {"id": "u3", "status": "inProgress"}}}}
 {"type": "emit_inbound", "frame": {"method": "turn/completed", "params": {"threadId": "t9", "turn": {"id": "u3", "status": "completed", "error": null, "items": []}}}}
-{"type": "runtime_exit"}

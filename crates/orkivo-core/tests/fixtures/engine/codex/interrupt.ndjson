@@ -12,4 +12,3 @@
 {"type": "expect_outbound", "frame": {"id": 5, "method": "thread/backgroundTerminals/terminate", "params": {"threadId": "t1", "processId": "111"}}}
 {"type": "emit_inbound", "frame": {"id": 5, "result": {"terminated": true}}}
 {"type": "emit_inbound", "frame": {"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u1", "status": "interrupted", "error": null, "items": []}}}}
-{"type": "runtime_exit"}

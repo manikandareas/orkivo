@@ -9,4 +9,3 @@
 {"type":"expect_outbound","frame":{"id":0,"result":{"decision":"decline"}}}
 {"type":"expect_outbound","frame":{"id":3,"method":"thread/read","params":{"threadId":"nope"}}}
 {"type":"emit_inbound","frame":{"id":3,"error":{"code":-32600,"message":"thread not found"}}}
-{"type":"runtime_exit"}
