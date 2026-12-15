@@ -37,6 +37,10 @@ export function Accounts({ providerSetup }: { providerSetup?: ReactNode }) {
   // The provider's own sign-in for one account; its output carries the link and any code prompt.
   const [signIn, setSignIn] = useState<{ account: Account; lines: string[] } | null>(null);
   const cancelled = useRef(false);
+  // A sign-in still running when the page closes would hold the provider's one sign-in slot.
+  const running = useRef<ProviderKind | null>(null);
+  useEffect(() => { running.current = signIn?.account.providerKind ?? null; });
+  useEffect(() => () => { if (running.current) void api.setupCancel(running.current); }, []);
 
   const reload = () => api.listAccounts().then(setItems, (e) => setError(errorMessage(e)));
   useEffect(() => void reload(), []);

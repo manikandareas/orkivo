@@ -236,10 +236,14 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+/// Only the form Orkivo creates (lowercase, hyphenated): on case-insensitive disks (macOS,
+/// Windows) another spelling would name the same file under another key of the running chats.
 fn check_id(id: &str) -> Result<&str> {
     uuid::Uuid::parse_str(id)
+        .ok()
+        .filter(|u| u.hyphenated().to_string() == id)
         .map(|_| id)
-        .map_err(|_| Error::InvalidInput("invalid chat id".into()))
+        .ok_or_else(|| Error::InvalidInput("invalid chat id".into()))
 }
 
 /// A model alias or id the CLI gets as one argument.
@@ -259,13 +263,15 @@ fn chat_path(dir: &Path, id: &str) -> PathBuf {
 
 pub fn save(dir: &Path, chat: &Chat) -> Result<()> {
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!("{}.json.tmp", chat.id));
-    std::fs::write(
-        &tmp,
-        serde_json::to_vec(chat).map_err(|e| Error::Io(e.to_string()))?,
-    )?;
-    std::fs::rename(tmp, chat_path(dir, &chat.id))?;
-    Ok(())
+    // Its own temporary file per save: two saves of one chat never write into the same file.
+    let tmp = dir.join(format!("{}.{}.tmp", chat.id, uuid::Uuid::new_v4()));
+    let bytes = serde_json::to_vec(chat).map_err(|e| Error::Io(e.to_string()))?;
+    let saved =
+        std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, chat_path(dir, &chat.id)));
+    if saved.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(saved?)
 }
 
 pub fn get(dir: &Path, id: &str) -> Result<Chat> {
@@ -434,6 +440,7 @@ pub fn set_target(
         chat.provider = provider;
         chat.account_id = account_id;
         chat.session = None;
+        chat.resume_at = None;
         save(dir, &chat)?;
     }
     Ok(chat)
@@ -819,8 +826,11 @@ async fn run(
     emit: &mut impl FnMut(ChatEvent),
 ) -> Result<()> {
     let (tx, mut steer) = mpsc::channel(4);
-    STEERS.lock().unwrap().insert(chat.id.clone(), tx);
-    let _steering = Steering(chat.id.clone());
+    // A compaction takes no messages: its summary replaces the reply text they would join.
+    let _steering = prompt.is_some().then(|| {
+        STEERS.lock().unwrap().insert(chat.id.clone(), tx);
+        Steering(chat.id.clone())
+    });
     if chat.provider == ProviderKind::Codex {
         let engine = codex::engine(store, home).await?;
         return engine
@@ -843,6 +853,9 @@ struct Cut<'a> {
     at: Option<&'a str>,
     next_user: Option<&'a str>,
     next_reply: Option<&'a str>,
+    /// False when the first later message or reply has no id (a failed turn, an older chat): the
+    /// provider cannot be cut there, so nothing after the cut may be kept by an id further on.
+    exact: bool,
 }
 
 fn cut(chat: &Chat, index: usize) -> Result<Cut<'_>> {
@@ -852,16 +865,15 @@ fn cut(chat: &Chat, index: usize) -> Result<Cut<'_>> {
         .filter(|m| m.role == "assistant")
         .ok_or_else(|| Error::InvalidInput("Pick a reply.".into()))?;
     let later = &chat.messages[index + 1..];
-    let id_of = |role: &str| {
-        later
-            .iter()
-            .find(|m| m.role == role)
-            .and_then(|m| m.turn_id.as_deref())
-    };
+    let first = |role: &str| later.iter().find(|m| m.role == role);
+    let id_of = |role: &str| first(role).and_then(|m| m.turn_id.as_deref());
     let c = Cut {
         at: m.turn_id.as_deref(),
         next_user: id_of("user"),
         next_reply: id_of("assistant"),
+        exact: ["user", "assistant"]
+            .iter()
+            .all(|r| first(r).is_none_or(|m| m.turn_id.is_some())),
     };
     if chat.provider == ProviderKind::Codex && c.at.is_some() && c.next_reply == c.at {
         return Err(Error::InvalidInput(
@@ -899,26 +911,30 @@ pub async fn revert(
 ) -> Result<Reverted> {
     let mut chat = get(dir, id)?;
     let c = cut(&chat, index)?;
-    let (at, next_user, next_reply) = (
+    let (at, next_user, next_reply, exact) = (
         c.at.map(str::to_owned),
         c.next_user.map(str::to_owned),
         c.next_reply.map(str::to_owned),
+        c.exact,
     );
     let mut files_restored = None;
     match chat.provider {
         ProviderKind::Codex => match (at, next_reply) {
-            (Some(_), Some(before)) if chat.session.is_some() => {
+            (Some(_), Some(before)) if chat.session.is_some() && exact => {
                 codex::engine(store, home)
                     .await?
                     .revert(&mut chat, &before)
                     .await?;
             }
-            (_, None) => {}
+            (_, None) if exact => {}
             _ => chat.session = None,
         },
         ProviderKind::ClaudeCode => {
             if let Some(user) = &next_user {
                 files_restored = Some(claude::rewind(&chat.id, user).await);
+            } else if !exact {
+                // A later message without its id: where Claude's file checkpoint is is unknown.
+                files_restored = Some(false);
             }
             // The next message starts a process that resumes up to the reply and forks.
             claude::close_idle(Some(&chat.id));
@@ -950,7 +966,11 @@ pub async fn fork(
 ) -> Result<Chat> {
     let mut chat = get(dir, id)?;
     let c = cut(&chat, index)?;
-    let (at, next_reply) = (c.at.map(str::to_owned), c.next_reply.map(str::to_owned));
+    let (at, next_reply, exact) = (
+        c.at.map(str::to_owned),
+        c.next_reply.map(str::to_owned),
+        c.exact,
+    );
     let mut forked = Chat {
         id: uuid::Uuid::new_v4().to_string(),
         title: format!("{} (fork)", chat.title)
@@ -964,7 +984,8 @@ pub async fn fork(
     };
     match chat.provider {
         ProviderKind::Codex => {
-            forked.session = match (&at, chat.session.is_some()) {
+            // Without exact ids the fork starts a new thread with a recap of its messages.
+            forked.session = match (&at, chat.session.is_some() && exact) {
                 (Some(_), true) => Some(
                     codex::engine(store, home)
                         .await?
@@ -1254,6 +1275,36 @@ mod tests {
                 .len(),
             4
         );
+
+        // A later reply without its id (a failed turn): Codex cannot be cut there, so the
+        // thread is dropped for a recap instead of keeping what came after.
+        let mut y = chat(ProviderKind::Codex, Some("t2"), "");
+        y.messages = vec![
+            msg("user", "one", None),
+            msg("assistant", "1", Some("v1")),
+            msg("user", "two", None),
+            msg("assistant", "failed", None),
+            msg("user", "three", None),
+            msg("assistant", "3", Some("v3")),
+        ];
+        save(dir, &y).unwrap();
+        let f = fork(&store, dir, &y.id, None, 1).await.unwrap();
+        assert_eq!((f.messages.len(), f.session), (2, None));
+        let r = revert(&store, dir, &y.id, None, 1).await.unwrap();
+        assert_eq!((r.chat.messages.len(), r.chat.session), (2, None));
+
+        // Claude: without the later message's id its file checkpoint is unknown.
+        let mut z = chat(ProviderKind::ClaudeCode, Some("s2"), "");
+        z.messages = vec![
+            msg("user", "one", Some("w1")),
+            msg("assistant", "1", Some("b1")),
+            msg("user", "two", None),
+            msg("assistant", "2", Some("b2")),
+        ];
+        save(dir, &z).unwrap();
+        let r = revert(&store, dir, &z.id, None, 1).await.unwrap();
+        assert_eq!(r.files_restored, Some(false));
+        assert_eq!(r.chat.resume_at.as_deref(), Some("b1"));
     }
 
     #[tokio::test]
@@ -1389,6 +1440,21 @@ mod tests {
         assert_eq!(get(dir.path(), &c.id).unwrap(), c);
         assert_eq!(list(dir.path())[0].id, c.id);
         assert!(get(dir.path(), "../x").is_err());
+        // Another spelling of the same id is refused (the same file on macOS and Windows).
+        for other in [
+            c.id.to_uppercase(),
+            format!("{{{}}}", c.id),
+            c.id.replace('-', ""),
+        ] {
+            assert_eq!(get(dir.path(), &other).unwrap_err().code(), "INVALID_INPUT");
+        }
+        // Saves leave no temporary files behind.
+        save(dir.path(), &c).unwrap();
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            2,
+            "files/ and the chat"
+        );
         assert!(
             create(
                 dir.path(),

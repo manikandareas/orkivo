@@ -1472,29 +1472,45 @@ impl ChatRuns {
     pub(crate) fn is_idle(&self) -> bool {
         self.0.lock().unwrap().is_empty()
     }
-    /// Registers a run of the chat; refused while one runs.
-    fn start(&self, id: &str) -> Result<cli_chat::CancellationToken, orkivo_core::Error> {
+    /// Registers a reply of the chat; refused while the chat is busy.
+    fn start(&self, id: &str) -> Result<ChatRun<'_>, orkivo_core::Error> {
+        self.reserve(id)
+            .ok_or_else(|| orkivo_core::Error::InvalidInput("This chat is still answering.".into()))
+    }
+    /// Holds the chat for one change (revert, settings, delete, …); refused while it is busy.
+    fn idle(&self, id: &str) -> Result<ChatRun<'_>, orkivo_core::Error> {
+        self.reserve(id)
+            .ok_or_else(|| orkivo_core::Error::Conflict("Wait for the reply to finish.".into()))
+    }
+    fn reserve(&self, id: &str) -> Option<ChatRun<'_>> {
         let mut map = self.0.lock().unwrap();
         if map.contains_key(id) {
-            return Err(orkivo_core::Error::InvalidInput(
-                "This chat is still answering.".into(),
-            ));
+            return None;
         }
         let cancel = cli_chat::CancellationToken::new();
         map.insert(id.to_owned(), cancel.clone());
-        Ok(cancel)
-    }
-    /// Refuses while the chat answers.
-    fn idle(&self, id: &str) -> Result<(), orkivo_core::Error> {
-        if self.0.lock().unwrap().contains_key(id) {
-            return Err(orkivo_core::Error::Conflict(
-                "Wait for the reply to finish.".into(),
-            ));
-        }
-        Ok(())
+        Some(ChatRun {
+            runs: self,
+            id: id.to_owned(),
+            cancel,
+        })
     }
     fn cancel_all(&self) {
         self.0.lock().unwrap().values().for_each(|c| c.cancel());
+    }
+}
+
+/// A chat held by one command, taken before it reads the chat or its account and released
+/// when dropped, also when the command is cancelled or panics.
+struct ChatRun<'a> {
+    runs: &'a ChatRuns,
+    id: String,
+    cancel: cli_chat::CancellationToken,
+}
+
+impl Drop for ChatRun<'_> {
+    fn drop(&mut self) {
+        self.runs.0.lock().unwrap().remove(&self.id);
     }
 }
 
@@ -1534,9 +1550,7 @@ fn chat_set_model<Rt: tauri::Runtime>(
     id: String,
     model: String,
 ) -> R<cli_chat::Chat> {
-    if runs.0.lock().unwrap().contains_key(&id) {
-        return Err(orkivo_core::Error::Conflict("Wait for the reply to finish.".into()).into());
-    }
+    let _run = runs.idle(&id)?;
     Ok(cli_chat::set_model(&chats_dir(&app)?, &id, &model)?)
 }
 
@@ -1548,9 +1562,7 @@ fn chat_set_mcp_off<Rt: tauri::Runtime>(
     id: String,
     off: bool,
 ) -> R<cli_chat::Chat> {
-    if runs.0.lock().unwrap().contains_key(&id) {
-        return Err(orkivo_core::Error::Conflict("Wait for the reply to finish.".into()).into());
-    }
+    let _run = runs.idle(&id)?;
     Ok(cli_chat::set_mcp_off(&chats_dir(&app)?, &id, off)?)
 }
 
@@ -1563,9 +1575,7 @@ fn chat_set_effort<Rt: tauri::Runtime>(
     id: String,
     effort: String,
 ) -> R<cli_chat::Chat> {
-    if runs.0.lock().unwrap().contains_key(&id) {
-        return Err(orkivo_core::Error::Conflict("Wait for the reply to finish.".into()).into());
-    }
+    let _run = runs.idle(&id)?;
     Ok(cli_chat::set_effort(&chats_dir(&app)?, &id, &effort)?)
 }
 
@@ -1577,9 +1587,7 @@ fn chat_set_plan<Rt: tauri::Runtime>(
     id: String,
     plan: bool,
 ) -> R<cli_chat::Chat> {
-    if runs.0.lock().unwrap().contains_key(&id) {
-        return Err(orkivo_core::Error::Conflict("Wait for the reply to finish.".into()).into());
-    }
+    let _run = runs.idle(&id)?;
     Ok(cli_chat::set_plan(&chats_dir(&app)?, &id, plan)?)
 }
 
@@ -1593,9 +1601,7 @@ fn chat_set_mode<Rt: tauri::Runtime>(
     mode: orkivo_core::engine::RuntimeMode,
     confirm: bool,
 ) -> R<cli_chat::Chat> {
-    if runs.0.lock().unwrap().contains_key(&id) {
-        return Err(orkivo_core::Error::Conflict("Wait for the reply to finish.".into()).into());
-    }
+    let _run = runs.idle(&id)?;
     Ok(cli_chat::set_runtime_mode(
         &chats_dir(&app)?,
         &id,
@@ -1614,9 +1620,7 @@ async fn chat_set_account<Rt: tauri::Runtime>(
     provider: ProviderKind,
     account_id: Option<String>,
 ) -> R<cli_chat::Chat> {
-    if runs.0.lock().unwrap().contains_key(&id) {
-        return Err(orkivo_core::Error::Conflict("Wait for the reply to finish.".into()).into());
-    }
+    let _run = runs.idle(&id)?;
     account_home(&store, provider, account_id.clone()).await?;
     Ok(cli_chat::set_target(
         &chats_dir(&app)?,
@@ -1659,25 +1663,23 @@ async fn chat_send<Rt: tauri::Runtime>(
     attachments: Vec<String>,
     on_event: Channel<InvokeResponseBody>,
 ) -> R<cli_chat::Chat> {
+    let run = runs.start(&id)?;
     let dir = chats_dir(&app)?;
     let chat = cli_chat::get(&dir, &id)?;
     let home = account_home(&store, chat.provider, chat.account_id.clone()).await?;
-    let cancel = runs.start(&id)?;
-    let result = cli_chat::send(
+    Ok(cli_chat::send(
         &store,
         &dir,
         &id,
         home.as_deref(),
         &text,
         &attachments,
-        &cancel,
+        &run.cancel,
         |ev| {
             let _ = on_event.send(json(ev));
         },
     )
-    .await;
-    runs.0.lock().unwrap().remove(&id);
-    Ok(result?)
+    .await?)
 }
 
 /// A message for the chat's running reply (docs/provider-engine.md §6.2).
@@ -1695,16 +1697,16 @@ async fn chat_compact<Rt: tauri::Runtime>(
     id: String,
     on_event: Channel<InvokeResponseBody>,
 ) -> R<cli_chat::Chat> {
+    let run = runs.start(&id)?;
     let dir = chats_dir(&app)?;
     let chat = cli_chat::get(&dir, &id)?;
     let home = account_home(&store, chat.provider, chat.account_id.clone()).await?;
-    let cancel = runs.start(&id)?;
-    let result = cli_chat::compact(&store, &dir, &id, home.as_deref(), &cancel, |ev| {
-        let _ = on_event.send(json(ev));
-    })
-    .await;
-    runs.0.lock().unwrap().remove(&id);
-    Ok(result?)
+    Ok(
+        cli_chat::compact(&store, &dir, &id, home.as_deref(), &run.cancel, |ev| {
+            let _ = on_event.send(json(ev));
+        })
+        .await?,
+    )
 }
 
 /// Goes back to a reply; later messages go, and Claude restores the files it changed since.
@@ -1716,7 +1718,7 @@ async fn chat_revert<Rt: tauri::Runtime>(
     id: String,
     index: usize,
 ) -> R<cli_chat::Reverted> {
-    runs.idle(&id)?;
+    let _run = runs.idle(&id)?;
     let dir = chats_dir(&app)?;
     let chat = cli_chat::get(&dir, &id)?;
     let home = account_home(&store, chat.provider, chat.account_id).await?;
@@ -1732,7 +1734,7 @@ async fn chat_fork<Rt: tauri::Runtime>(
     id: String,
     index: usize,
 ) -> R<cli_chat::Chat> {
-    runs.idle(&id)?;
+    let _run = runs.idle(&id)?;
     let dir = chats_dir(&app)?;
     let chat = cli_chat::get(&dir, &id)?;
     let home = account_home(&store, chat.provider, chat.account_id).await?;
@@ -1743,12 +1745,20 @@ async fn chat_fork<Rt: tauri::Runtime>(
 async fn chat_rename<Rt: tauri::Runtime>(
     app: tauri::AppHandle<Rt>,
     store: State<'_, Store>,
+    runs: State<'_, ChatRuns>,
     id: String,
     title: String,
 ) -> R<cli_chat::Chat> {
+    // A reply saves the chat when it ends and would put the old title back.
+    let _run = runs.idle(&id)?;
     let dir = chats_dir(&app)?;
     let chat = cli_chat::get(&dir, &id)?;
-    let home = account_home(&store, chat.provider, chat.account_id).await?;
+    // A removed account still lets its chats be renamed; only the provider's own list is skipped
+    // (its thread is loaded in no running app-server of another login).
+    let home = account_home(&store, chat.provider, chat.account_id)
+        .await
+        .ok()
+        .flatten();
     Ok(cli_chat::rename(&dir, &id, home.as_deref(), &title).await?)
 }
 
@@ -1864,12 +1874,12 @@ async fn chat_delete<Rt: tauri::Runtime>(
     runs: State<'_, ChatRuns>,
     id: String,
 ) -> R<()> {
-    if runs.0.lock().unwrap().contains_key(&id) {
-        return Err(orkivo_core::Error::InvalidInput("Stop the reply first.".into()).into());
-    }
+    let _run = runs.idle(&id)?;
     let dir = chats_dir(&app)?;
-    if let Ok(chat) = cli_chat::get(&dir, &id) {
-        let home = account_home(&store, chat.provider, chat.account_id).await?;
+    // A chat of a removed account is still deleted; only its account's tasks are left to end.
+    if let Ok(chat) = cli_chat::get(&dir, &id)
+        && let Ok(home) = account_home(&store, chat.provider, chat.account_id).await
+    {
         // Codex keeps a thread's terminals while the app-server runs (docs §8).
         let _ = cli_chat::stop_tasks(&dir, &id, home.as_deref(), None).await;
     }
@@ -2002,7 +2012,7 @@ async fn delete_all_data<Rt: tauri::Runtime>(
     if !sup.active_ids().is_empty() || !runs.is_idle() {
         return Err(orkivo_core::Error::Busy.into());
     }
-    orkivo_core::engine::claude::close_idle(None);
+    orkivo_core::engine::close_all();
     match std::fs::remove_dir_all(chats_dir(&app)?) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             return Err(orkivo_core::Error::from(e).into());
@@ -2658,8 +2668,7 @@ pub fn run() {
                 && let Some(runs) = app.try_state::<ChatRuns>()
             {
                 runs.cancel_all();
-                orkivo_core::engine::claude::close_idle(None);
-                orkivo_core::engine::codex::close_all();
+                orkivo_core::engine::close_all();
             }
             if let tauri::RunEvent::Exit = event
                 && let Some(runs) = app.try_state::<SetupRuns>()
@@ -2767,6 +2776,25 @@ mod tests {
             },
         )
         .map(|b| b.deserialize().unwrap())
+    }
+
+    #[test]
+    fn a_chat_is_held_by_one_command_until_it_ends() {
+        let runs = ChatRuns::default();
+        let reply = runs.start("c1").unwrap();
+        assert_eq!(runs.idle("c1").err().unwrap().code(), "CONFLICT");
+        assert_eq!(runs.start("c1").err().unwrap().code(), "INVALID_INPUT");
+        assert!(runs.idle("c2").is_ok(), "other chats are free");
+        assert!(!runs.is_idle());
+        drop(reply);
+        assert!(runs.is_idle());
+        // A command that fails or is cancelled still lets go.
+        let held = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _run = runs.idle("c1").unwrap();
+            panic!("cancelled");
+        }));
+        assert!(held.is_err());
+        assert!(runs.start("c1").is_ok());
     }
 
     /// The JSON event shape is part of the IPC contract (field names must be camelCase).

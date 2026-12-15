@@ -2,6 +2,9 @@
 //! chat on stream-json with the control protocol, kept between replies (ADR 0020). Approvals and
 //! questions arrive as `can_use_tool` and are answered in the chat; the runtime mode and Plan
 //! switch through `set_permission_mode`; Stop interrupts the turn and keeps the process.
+//!
+//! Ported from T3 Code (MIT, © 2026 T3 Tools Inc.; see THIRD_PARTY_LICENSES.md):
+//! `apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts` and `ClaudeHome.ts`.
 use super::{McpServer, RuntimeMode, TaskInfo, version, wire};
 use crate::cli_chat::{CHART_HINT, Chat, ChatEvent, Message, PENDING, Reply, SteerRx, Step, Wait};
 use crate::inventory::cli_command;
@@ -261,6 +264,8 @@ fn parse(v: &Value) -> Vec<Parsed> {
             let reason = status.map_or(error.to_owned(), |s| format!("{error}, {s}"));
             vec![Parsed::Retry(reason.chars().take(200).collect())]
         }
+        // A subagent streams too (with its `parent_tool_use_id`): only the main reply shows.
+        Some("stream_event") if !v.get("parent_tool_use_id").is_none_or(Value::is_null) => vec![],
         Some("stream_event")
             if str_at("/event/type") == Some("content_block_start")
                 && str_at("/event/content_block/type") == Some("text") =>
@@ -406,8 +411,10 @@ fn deliver(waiters: &Waiters, v: &Value) -> bool {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // Its tasks end with the process (`wire::Process` kills what is left).
+        // Its tasks end with the process (`wire::Process` kills what is left), and nobody will
+        // answer a control request sent to it.
         self.tasks.lock().unwrap().clear();
+        self.waiters.lock().unwrap().clear();
     }
 }
 
@@ -453,7 +460,12 @@ impl Session {
             args: args(chat, extra_dir),
             cwd: PathBuf::from(&chat.folder),
             env,
-            env_remove: LEAKED_ENV.map(str::to_owned).to_vec(),
+            // Unset for the default login (docs §4.2); set again above for an account's folder.
+            env_remove: [ProviderKind::ClaudeCode.home_env()]
+                .into_iter()
+                .chain(LEAKED_ENV)
+                .map(str::to_owned)
+                .collect(),
             #[cfg(unix)]
             registry: wire::registry::configured(),
             #[cfg(not(unix))]
@@ -536,6 +548,7 @@ impl Session {
     fn is_ready(&mut self) -> bool {
         loop {
             match self.inbound.try_recv() {
+                Ok(v) if deliver(&self.waiters, &v) || note_tasks(&self.tasks, &v) => {}
                 Ok(v) if v["type"] != "control_request" && parse(&v).is_empty() => {}
                 Ok(_) | Err(mpsc::error::TryRecvError::Disconnected) => return false,
                 Err(mpsc::error::TryRecvError::Empty) => return self.healthy,
@@ -672,17 +685,17 @@ impl Session {
                     let _ = done.send(sent);
                 }
                 () = cancel.cancelled() => {
-                    self.stop(&st).await;
+                    self.stop(&mut st).await;
                     break Err(Error::Io("Stopped.".into()));
                 }
                 () = &mut limit => {
-                    self.stop(&st).await;
+                    self.stop(&mut st).await;
                     break Err(Error::Io("The reply took longer than 30 minutes and was stopped.".into()));
                 }
             }
         };
-        // Requests still open are denied when their senders drop.
-        forget(&st.asks);
+        // Requests still open are denied; an ExitPlanMode answered just now counts below.
+        settle(&mut st).await;
         if plan_left.load(Ordering::SeqCst) {
             chat.plan = false;
             self.mode = after_plan;
@@ -806,14 +819,14 @@ impl Session {
                     questions,
                 });
                 let plan_left = plan_left.clone();
-                tokio::spawn(async move {
+                st.answering.push(tokio::spawn(async move {
                     let answer = rx.await.unwrap_or(None);
                     if tool == "ExitPlanMode" && answer.is_some() {
                         plan_left.store(true, Ordering::SeqCst);
                     }
                     let result = permission_result(&tool, &input, answer, after_plan);
                     let _ = out.send(success(&request_id, result)).await;
-                });
+                }));
             }
             Some("elicitation") => {
                 // MCP forms are declined, and said so (as in Codex chats).
@@ -839,8 +852,9 @@ impl Session {
 
     /// Stop (docs §8): deny open requests, interrupt the turn, and wait briefly for its end.
     /// A turn that does not end leaves the process unusable, so it is closed after the reply.
-    async fn stop(&mut self, st: &TurnState) {
-        forget(&st.asks);
+    async fn stop(&mut self, st: &mut TurnState) {
+        // Stop order (§8): the open requests are answered before the interrupt.
+        settle(st).await;
         self.next += 1;
         let id = format!("o-{}", self.next);
         let sent = self
@@ -870,7 +884,8 @@ impl Session {
                     .await
                     .unwrap_or(false)
         };
-        if !ended {
+        // A steered message still queued on stdin would run unseen once the process is parked.
+        if !ended || !st.queued.is_empty() {
             self.healthy = false;
         }
     }
@@ -906,6 +921,8 @@ struct TurnState {
     last_assistant: Option<String>,
     /// Open requests in `PENDING`.
     asks: Vec<String>,
+    /// The tasks that answer them: awaited before an interrupt and before Plan's end is read.
+    answering: Vec<tokio::task::JoinHandle<()>>,
     failed: Option<String>,
     final_text: Option<String>,
     /// The first output arrived (ends the wait).
@@ -917,6 +934,14 @@ fn forget(asks: &[String]) {
     let mut pending = PENDING.lock().unwrap();
     for id in asks {
         pending.remove(id);
+    }
+}
+
+/// Denies the turn's open requests and waits until every answer went out.
+async fn settle(st: &mut TurnState) {
+    forget(&st.asks);
+    for answering in std::mem::take(&mut st.answering) {
+        let _ = tokio::time::timeout(UI_CALL, answering).await;
     }
 }
 
@@ -971,6 +996,9 @@ async fn wait_idle(
             biased;
             v = inbound.recv() => {
                 let Some(v) = v else {
+                    // The process is gone: its tasks with it, so the reaper can end what is left.
+                    tasks.lock().unwrap().clear();
+                    waiters.lock().unwrap().clear();
                     healthy = false;
                     break;
                 };
@@ -1055,7 +1083,7 @@ fn stop_task_frame(task_id: &str) -> Value {
 
 /// The chat's waiting process, when it still fits. One that does not is closed. Waits for a
 /// reply Claude started by itself to end.
-async fn take_idle(chat: &Chat, key: u64) -> Option<Session> {
+async fn take_idle(chat: &Chat, key: u64, cancel: &CancellationToken) -> Option<Session> {
     let idle = IDLE.lock().unwrap().remove(&chat.id)?;
     let Idle {
         mut session,
@@ -1066,8 +1094,13 @@ async fn take_idle(chat: &Chat, key: u64) -> Option<Session> {
     } = idle;
     handback.cancel();
     let abort = reader.abort_handle();
-    match tokio::time::timeout(TURN_TIMEOUT, reader).await {
-        Ok(Ok((inbound, healthy))) => {
+    let waited = tokio::select! {
+        r = tokio::time::timeout(TURN_TIMEOUT, reader) => r.ok(),
+        // Stop while Claude finishes a reply of its own: that reply ends with its process.
+        () = cancel.cancelled() => None,
+    };
+    match waited {
+        Some(Ok((inbound, healthy))) => {
             session.inbound = inbound;
             session.healthy &= healthy;
         }
@@ -1117,14 +1150,8 @@ fn park(chat: &Chat, mut session: Session) {
                 turn,
             },
         );
-        let oldest = all
-            .iter()
-            .filter(|(_, i)| !i.has_tasks())
-            .min_by_key(|(_, i)| i.turn)
-            .map(|(k, _)| k.clone());
-        (all.len() > MAX_IDLE)
-            .then(|| all.remove(&oldest?))
-            .flatten()
+        let spare = all.iter().filter(|(_, i)| !i.has_tasks());
+        over_limit(spare.map(|(k, i)| (k, i.turn))).and_then(|k| all.remove(&k))
     };
     if let Some(i) = evicted {
         tokio::spawn(close_parked(i));
@@ -1149,6 +1176,20 @@ fn park(chat: &Chat, mut session: Session) {
     });
 }
 
+/// The oldest of the waiting processes without live tasks (chat id, park order) when there are
+/// more than `MAX_IDLE`. Processes with live tasks are kept anyway (docs §8), so only these count.
+fn over_limit<'a>(spare: impl Iterator<Item = (&'a String, u64)>) -> Option<String> {
+    let spare: Vec<_> = spare.collect();
+    (spare.len() > MAX_IDLE)
+        .then(|| {
+            spare
+                .iter()
+                .min_by_key(|(_, turn)| *turn)
+                .map(|(k, _)| (*k).clone())
+        })
+        .flatten()
+}
+
 /// Ends waiting Claude processes and their tasks: one chat's, or all (`None`).
 pub fn close_idle(id: Option<&str>) {
     let mut all = IDLE.lock().unwrap();
@@ -1156,7 +1197,23 @@ pub fn close_idle(id: Option<&str>) {
         Some(id) => all.remove(id).into_iter().collect(),
         None => all.drain().map(|(_, i)| i).collect(),
     };
-    // Dropping a session kills its process tree right away (`wire::Process`).
+    drop(all);
+    // Its task-panel entry goes too, and replies it wrote by itself belong to the timeline
+    // being left (revert, delete).
+    {
+        let (mut live, mut left) = (LIVE.lock().unwrap(), LEFT.lock().unwrap());
+        match id {
+            Some(id) => {
+                live.remove(id);
+                left.remove(id);
+            }
+            None => {
+                live.clear();
+                left.clear();
+            }
+        }
+    }
+    // No lock is held here: dropping a session kills its process tree right away (`wire::Process`).
     for i in gone {
         i.reader.abort();
     }
@@ -1300,7 +1357,7 @@ pub(crate) async fn turn(
     let cmd = cli_command(store, ProviderKind::ClaudeCode, home).await?;
     let program = PathBuf::from(cmd.as_std().get_program());
     let key = context_key(&program, chat, home, extra_dir);
-    let session = take_idle(chat, key).await;
+    let session = take_idle(chat, key, cancel).await;
     // Replies Claude wrote by itself while the chat waited come before the new message.
     let left = LEFT.lock().unwrap().remove(&chat.id).unwrap_or_default();
     let at = chat.messages.len().saturating_sub(usize::from(user));
@@ -1312,9 +1369,14 @@ pub(crate) async fn turn(
         };
         chat.messages.insert(at + n, message);
     }
+    let stopped = || Error::Io("Stopped.".into());
     let mut session = match session {
         Some(s) => s,
-        None => Session::start(program, home, chat, extra_dir, key).await?,
+        // Dropping a start that was stopped ends its process.
+        None => tokio::select! {
+            s = Session::start(program, home, chat, extra_dir, key) => s?,
+            () = cancel.cancelled() => return Err(stopped()),
+        },
     };
     LIVE.lock().unwrap().insert(
         chat.id.clone(),
@@ -1324,9 +1386,18 @@ pub(crate) async fn turn(
             session.waiters.clone(),
         ),
     );
-    if let Err(e) = session.set_mode(mode_name(chat)).await {
+    let set = tokio::select! {
+        r = session.set_mode(mode_name(chat)) => r,
+        () = cancel.cancelled() => Err(stopped()),
+    };
+    if let Err(e) = set {
         session.close().await;
         return Err(e);
+    }
+    if cancel.is_cancelled() {
+        // Stopped before the message went out: nothing reached Claude, so the process stays.
+        park(chat, session);
+        return Err(stopped());
     }
     let mut limits = Vec::new();
     let outcome = session
@@ -1552,6 +1623,174 @@ mod tests {
         let (r, reply, _) = turn(&mut s, &mut c, "Again", &CancellationToken::new(), |_| {}).await;
         r.unwrap();
         assert_eq!(reply.text, "Done.");
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn stop_denies_an_open_request_before_it_interrupts() {
+        let (mut s, server) = session(concat!(
+            r#"{"type":"expect_outbound","frame":{"type":"control_request","request_id":"o-1","request":{"subtype":"initialize","hooks":{}}}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"o-1","response":{}}}}"#,
+            "\n",
+            r#"{"type":"expect_outbound","frame":{"type":"user","message":{"role":"user","content":"Go"},"parent_tool_use_id":null}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm -rf build"}}}}"#,
+            "\n",
+            r#"{"type":"expect_outbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"r1","response":{"behavior":"deny","message":"<any>","interrupt":false}}}}"#,
+            "\n",
+            r#"{"type":"expect_outbound","frame":{"type":"control_request","request_id":"o-2","request":{"subtype":"interrupt"}}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"o-2","response":{}}}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"s1"}}"#,
+            "\n",
+        ))
+        .await;
+        let mut c = chat();
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let (r, _, _) = turn(&mut s, &mut c, "Go", &cancel, |ev| {
+            if matches!(ev, ChatEvent::Permission { .. }) {
+                stop.cancel();
+            }
+        })
+        .await;
+        assert_eq!(r.unwrap_err().to_string(), "Stopped.");
+        server.finish().await;
+    }
+
+    #[test]
+    fn a_subagents_streamed_text_stays_out_of_the_reply() {
+        let delta = |parent: Value| {
+            json!({"type": "stream_event", "parent_tool_use_id": parent,
+                "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "hi"}}})
+        };
+        assert!(matches!(&parse(&delta(Value::Null))[..], [Parsed::Text(t)] if t == "hi"));
+        assert!(parse(&delta(json!("toolu_1"))).is_empty());
+    }
+
+    #[test]
+    fn only_processes_without_live_tasks_count_toward_the_idle_limit() {
+        let ids: Vec<String> = (0..5).map(|n| format!("c{n}")).collect();
+        // Three with live tasks are not passed in: the one just parked is never evicted for them.
+        assert_eq!(over_limit([(&ids[3], 9)].into_iter()), None);
+        let spare = [(&ids[0], 4), (&ids[1], 2), (&ids[2], 7), (&ids[3], 9)];
+        assert_eq!(over_limit(spare.into_iter()), Some("c1".into()));
+        assert_eq!(over_limit(spare[..3].iter().copied()), None);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_process_that_exits_drops_its_tasks_and_pending_control_requests() {
+        let (tx, inbound) = mpsc::channel(4);
+        let (out, _) = wire::connect(
+            tokio::io::empty(),
+            tokio::io::sink(),
+            CancellationToken::new(),
+            None,
+        );
+        let tasks: Arc<Mutex<Vec<TaskInfo>>> = Arc::default();
+        let waiters: Waiters = Arc::default();
+        let (answer, answered) = oneshot::channel();
+        waiters.lock().unwrap().insert("c-1".into(), answer);
+        tx.send(
+            json!({"type": "system", "subtype": "background_tasks_changed",
+            "tasks": [{"task_id": "t1", "description": "sleep 300"}]}),
+        )
+        .await
+        .unwrap();
+        drop(tx); // the CLI exited
+        let (_, healthy) = wait_idle(
+            inbound,
+            out,
+            tasks.clone(),
+            waiters.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(!healthy);
+        assert!(tasks.lock().unwrap().is_empty(), "the reaper may end it");
+        assert!(answered.await.is_err(), "a control request ends at once");
+    }
+
+    #[tokio::test]
+    async fn stop_does_not_wait_for_a_reply_claude_started_while_the_chat_waited() {
+        let (client, mut server) = tokio::io::duplex(1 << 16);
+        let (read, write) = tokio::io::split(client);
+        let (out, inbound) = wire::connect(read, write, CancellationToken::new(), None);
+        let c = chat();
+        park(&c, Session::connect(out, inbound, None, "default", 0));
+        // Claude starts a reply of its own and never ends it.
+        tokio::io::AsyncWriteExt::write_all(
+            &mut server,
+            b"{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\"}}\n",
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let taken = tokio::time::timeout(Duration::from_secs(5), take_idle(&c, 0, &stop))
+            .await
+            .expect("Stop waited for Claude's own reply");
+        assert!(taken.is_none());
+        assert!(!IDLE.lock().unwrap().contains_key(&c.id));
+    }
+
+    #[tokio::test]
+    async fn stop_with_a_queued_steer_closes_the_process_so_the_message_never_runs() {
+        let (mut s, server) = session(concat!(
+            r#"{"type":"expect_outbound","frame":{"type":"control_request","request_id":"o-1","request":{"subtype":"initialize","hooks":{}}}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"o-1","response":{}}}}"#,
+            "\n",
+            r#"{"type":"expect_outbound","frame":{"type":"user","message":{"role":"user","content":"Run"},"parent_tool_use_id":null}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Working"}},"session_id":"s1","parent_tool_use_id":null}}"#,
+            "\n",
+            r#"{"type":"expect_outbound","frame":{"type":"user","message":{"role":"user","content":"Also this"},"parent_tool_use_id":null}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"."}},"session_id":"s1","parent_tool_use_id":null}}"#,
+            "\n",
+            r#"{"type":"expect_outbound","frame":{"type":"control_request","request_id":"o-2","request":{"subtype":"interrupt"}}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"type":"control_response","response":{"subtype":"success","request_id":"o-2","response":{"still_queued":["Also this"]}}}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"s1"}}"#,
+            "\n",
+        ))
+        .await;
+        let mut c = chat();
+        let cancel = CancellationToken::new();
+        let (steer_tx, mut steer) = mpsc::channel(1);
+        let mut texts = 0;
+        let mut reply = Message::default();
+        let r = s
+            .turn(
+                &mut c,
+                "Run",
+                false,
+                Instant::now(),
+                &cancel,
+                &mut steer,
+                &mut reply,
+                &mut vec![],
+                &mut |ev| {
+                    if matches!(ev, ChatEvent::Text { .. }) {
+                        texts += 1;
+                        if texts == 1 {
+                            let (done, _) = oneshot::channel();
+                            steer_tx.try_send(("Also this".into(), done)).unwrap();
+                        } else {
+                            cancel.cancel();
+                        }
+                    }
+                },
+            )
+            .await;
+        assert_eq!(r.unwrap_err().to_string(), "Stopped.");
+        assert!(!s.healthy, "a parked process would run the queued message");
         server.finish().await;
     }
 
@@ -2100,7 +2339,9 @@ done
         assert!(tasks(&c.id).is_empty(), "the list follows stop_task");
         assert!(!alive("^sleep 302$"), "stop_task ended it");
 
-        let mut s = take_idle(&c, 0).await.expect("still waiting");
+        let mut s = take_idle(&c, 0, &CancellationToken::new())
+            .await
+            .expect("still waiting");
         let (r, _, _) = turn(&mut s, &mut c, &background(303), &none, |_| {}).await;
         r.unwrap();
         assert!(alive("^sleep 303$"));

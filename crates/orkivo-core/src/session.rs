@@ -334,7 +334,7 @@ impl Supervisor {
         self.store
             .set_session_state(&id, SessionState::Starting, None)
             .await?;
-        let pty = match pty::spawn(&argv, &cwd, &env, rows, cols) {
+        let pty = match pty::spawn(&argv, &cwd, &env, &[kind.home_env()], rows, cols) {
             Ok(p) => p,
             Err(e) => {
                 self.store
@@ -376,7 +376,14 @@ impl Supervisor {
             .unwrap_or_else(|| "/bin/sh".into());
         #[cfg(not(unix))]
         let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into());
-        let pty = pty::spawn(std::slice::from_ref(&shell), &cwd, TERM_ENV, rows, cols)?;
+        let pty = pty::spawn(
+            std::slice::from_ref(&shell),
+            &cwd,
+            TERM_ENV,
+            &[],
+            rows,
+            cols,
+        )?;
         let id = uuid::Uuid::new_v4().to_string();
         let info = SessionLaunchInfo {
             workspace_folder: plain_path(&cwd.to_string_lossy()).to_owned(),
@@ -403,7 +410,7 @@ impl Supervisor {
         let home = std::env::home_dir()
             .filter(|home| home.is_dir())
             .unwrap_or_else(|| PathBuf::from("/"));
-        let pty = pty::spawn(&host.argv(), &home, TERM_ENV, rows, cols)?;
+        let pty = pty::spawn(&host.argv(), &home, TERM_ENV, &[], rows, cols)?;
         let id = uuid::Uuid::new_v4().to_string();
         let info = SessionLaunchInfo {
             workspace_folder: home.to_string_lossy().into_owned(),

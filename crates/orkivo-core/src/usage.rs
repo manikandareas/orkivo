@@ -618,16 +618,25 @@ mod tests {
             .await
             .unwrap();
         let cli = dir.path().join("codex");
+        // One app-server for every refresh, answering each request by its id. `codex.fail`
+        // makes the account reads fail, as a CLI that cannot read the usage does.
         std::fs::write(&cli, r#"#!/bin/sh
-[ "$*" = 'app-server --listen stdio://' ] || exit 2
+[ "$*" = app-server ] || exit 2
 [ "${CODEX_HOME##*/}" = selected ] || exit 3
-IFS= read -r request; case "$request" in *'"initialize"'*) ;; *) exit 4;; esac
-printf '%s\n' '{"id":1,"result":{}}'
-IFS= read -r request; case "$request" in *'"initialized"'*) ;; *) exit 5;; esac
-IFS= read -r request; case "$request" in *'"account/rateLimits/read"'*) ;; *) exit 6;; esac
-printf '%s\n' '{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":23,"windowDurationMins":300,"resetsAt":2000000000}}}}'
-IFS= read -r request; case "$request" in *'"account/usage/read"'*) ;; *) exit 7;; esac
-printf '%s\n' '{"id":3,"result":{"summary":{"lifetimeTokens":12345},"dailyUsageBuckets":[{"startDate":"2026-12-06","tokens":150}]}}'
+while IFS= read -r request; do
+  id=$(printf '%s' "$request" | sed -n 's/^{"id":\([0-9]*\),.*/\1/p')
+  [ -n "$id" ] || continue
+  if [ -e "$0.fail" ]; then
+    printf '{"id":%s,"error":{"code":-32603,"message":"failed"}}\n' "$id"
+    continue
+  fi
+  case "$request" in
+    *'"initialize"'*) printf '{"id":%s,"result":{}}\n' "$id" ;;
+    *'"account/rateLimits/read"'*) printf '{"id":%s,"result":{"rateLimits":{"primary":{"usedPercent":23,"windowDurationMins":300,"resetsAt":2000000000}}}}\n' "$id" ;;
+    *'"account/usage/read"'*) printf '{"id":%s,"result":{"summary":{"lifetimeTokens":12345},"dailyUsageBuckets":[{"startDate":"2026-12-06","tokens":150}]}}\n' "$id" ;;
+    *) exit 6 ;;
+  esac
+done
 "#).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
         let trusted = verify_executable(&cli).unwrap();
@@ -647,7 +656,7 @@ printf '%s\n' '{"id":3,"result":{"summary":{"lifetimeTokens":12345},"dailyUsageB
         refresh_codex(&store, &account.id).await.unwrap();
         let original = snapshots(&store).await.unwrap().pop().unwrap();
         assert!(!original.refresh_failed);
-        std::fs::write(&cli, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::write(dir.path().join("codex.fail"), "").unwrap();
         assert!(refresh_codex(&store, &account.id).await.is_err());
         let stale = snapshots(&store).await.unwrap().pop().unwrap();
         assert!(stale.refresh_failed);

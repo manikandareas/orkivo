@@ -1,6 +1,9 @@
 //! Codex driver (ADR 0024, docs/provider-engine.md §4.1, §5, §6): one `codex app-server` per
 //! login, one thread per chat, replies streamed as chat events, approvals and questions answered
 //! in the chat, and Stop that interrupts the turn and ends the commands it started.
+//!
+//! Ported from T3 Code (MIT, © 2026 T3 Tools Inc.; see THIRD_PARTY_LICENSES.md):
+//! `apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts`.
 use super::rpc::{Incoming, Rpc, RpcError};
 use super::{McpServer, RuntimeMode, TaskInfo, version, wire};
 use crate::cli_chat::{Chat, ChatEvent, Message, PENDING, SteerRx, Step, TokenUsage};
@@ -70,21 +73,29 @@ pub async fn sign_in(
 ) -> Result<()> {
     let cancel = {
         let mut running = SIGN_IN.lock().unwrap();
-        if running.as_ref().is_some_and(|c| !c.is_cancelled()) {
+        // Also while a cancelled one still ends (`account/login/cancel`): both would share the
+        // engine's completion channel, and the first to end would take the other's.
+        if running.is_some() {
             return Err(Error::Busy);
         }
         let c = CancellationToken::new();
         *running = Some(c.clone());
         c
     };
-    on_line("Starting Codex".into());
-    let result = async {
-        let e = engine(store, home).await?;
-        e.sign_in(&cancel, timeout, &mut on_line, open).await
+    // Cleared however this ends, also when the caller drops it.
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) {
+            SIGN_IN.lock().unwrap().take();
+        }
     }
-    .await;
-    SIGN_IN.lock().unwrap().take();
-    result
+    let _running = Running;
+    on_line("Starting Codex".into());
+    let e = tokio::select! {
+        e = engine(store, home) => e?,
+        () = cancel.cancelled() => return Err(Error::Io("Sign-in cancelled.".into())),
+    };
+    e.sign_in(&cancel, timeout, &mut on_line, open).await
 }
 
 /// Cancels the running Codex sign-in, if any.
@@ -108,12 +119,23 @@ pub async fn engine(store: &Store, home: Option<&str>) -> Result<Arc<Engine>> {
     let cmd = crate::inventory::cli_command(store, ProviderKind::Codex, home).await?;
     let program = PathBuf::from(cmd.as_std().get_program());
     let key = (program.clone(), home.map(str::to_owned));
-    let mut all = ENGINES.lock().await;
-    if let Some(e) = all.get(&key).filter(|e| e.alive.load(Ordering::SeqCst)) {
+    let alive = |all: &HashMap<Key, Arc<Engine>>| {
+        all.get(&key)
+            .filter(|e| e.alive.load(Ordering::SeqCst))
+            .cloned()
+    };
+    if let Some(e) = alive(&*ENGINES.lock().await) {
         e.touch();
-        return Ok(e.clone());
+        return Ok(e);
     }
+    // Started without the lock: a start takes up to a minute, and other logins (and Quit's
+    // `close_all`) must not wait for it. A start that lost a race is dropped, ending its CLI.
     let e = Arc::new(Engine::start(program, home).await?);
+    let mut all = ENGINES.lock().await;
+    if let Some(won) = alive(&all) {
+        won.touch();
+        return Ok(won);
+    }
     all.insert(key.clone(), e.clone());
     reap_when_idle(key, Arc::downgrade(&e));
     Ok(e)
@@ -192,13 +214,22 @@ fn reap_when_idle(key: Key, weak: Weak<Engine>) {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
             let Some(e) = weak.upgrade() else { return };
-            let done = !e.alive.load(Ordering::SeqCst)
-                || (e.routes.lock().unwrap().is_empty() && e.used.lock().unwrap().elapsed() > IDLE);
-            if done {
-                let mut all = ENGINES.lock().await;
-                if all.get(&key).is_some_and(|x| Arc::ptr_eq(x, &e)) {
-                    all.remove(&key);
-                }
+            if !e.idle() {
+                continue;
+            }
+            // Background terminals end with their app-server: one still running keeps it,
+            // as live tasks keep a Claude process (docs §8).
+            if e.alive.load(Ordering::SeqCst) && e.has_terminals().await {
+                e.touch();
+                continue;
+            }
+            let mut all = ENGINES.lock().await;
+            // Checked again under the lock: a chat may have taken it meanwhile.
+            if e.idle() && all.get(&key).is_some_and(|x| Arc::ptr_eq(x, &e)) {
+                all.remove(&key);
+                return;
+            }
+            if !e.alive.load(Ordering::SeqCst) {
                 return;
             }
         }
@@ -214,7 +245,12 @@ impl Engine {
             env: home
                 .map(|h| vec![(ProviderKind::Codex.home_env().to_owned(), h.to_owned())])
                 .unwrap_or_default(),
-            env_remove: API_KEYS.map(str::to_owned).to_vec(),
+            // Unset for the default login (docs §4.1); set again above for an account's folder.
+            env_remove: [ProviderKind::Codex.home_env()]
+                .into_iter()
+                .chain(API_KEYS)
+                .map(str::to_owned)
+                .collect(),
             #[cfg(unix)]
             registry: wire::registry::configured(),
             #[cfg(not(unix))]
@@ -255,13 +291,15 @@ impl Engine {
     }
 
     pub(crate) async fn handshake(&self) -> Result<()> {
+        // Unused output deltas are opted out: a noisy command would otherwise fill the routing
+        // queues while a Stop or steer waits for its answer.
         let init = self
             .rpc
             .request(
                 "initialize",
                 json!({
                     "clientInfo": {"name": "orkivo", "title": "Orkivo", "version": env!("CARGO_PKG_VERSION")},
-                    "capabilities": {"experimentalApi": true, "optOutNotificationMethods": ["turn/diff/updated"]},
+                    "capabilities": {"experimentalApi": true, "optOutNotificationMethods": ["turn/diff/updated", "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "process/outputDelta"]},
                 }),
                 CALL,
             )
@@ -275,6 +313,25 @@ impl Engine {
 
     fn touch(&self) {
         *self.used.lock().unwrap() = Instant::now();
+    }
+
+    /// Exited, or with no turn, no sign-in and no use for `IDLE`.
+    fn idle(&self) -> bool {
+        !self.alive.load(Ordering::SeqCst)
+            || (self.routes.lock().unwrap().is_empty()
+                && self.login.lock().unwrap().is_none()
+                && self.used.lock().unwrap().elapsed() > IDLE)
+    }
+
+    /// Whether a thread open here still runs a background terminal.
+    async fn has_terminals(&self) -> bool {
+        let threads: Vec<String> = self.loaded.lock().unwrap().keys().cloned().collect();
+        for thread in threads {
+            if !self.terminals(&thread).await.is_empty() {
+                return true;
+            }
+        }
+        false
     }
 
     /// One request outside a turn (`model/list`, `account/rateLimits/read`, …).
@@ -316,13 +373,21 @@ impl Engine {
             else {
                 return Err(Error::Io("Codex did not start a sign-in.".into()));
             };
+            // Cancelled while Codex started it: no browser tab for a sign-in nobody wants.
+            if cancel.is_cancelled() {
+                let _ = self.request("account/login/cancel", json!({"loginId": id}), STOP_CALL).await;
+                return Err(Error::Io("Sign-in cancelled.".into()));
+            }
             on_line(format!("Sign in in your browser: {url}"));
             open(url);
             let limit = tokio::time::sleep(timeout);
             tokio::pin!(limit);
             loop {
                 tokio::select! {
-                    Some(p) = done.recv() => {
+                    p = done.recv() => {
+                        let Some(p) = p else {
+                            return Err(Error::Io("Codex stopped unexpectedly.".into()));
+                        };
                         // A completion without an id answers the only sign-in that runs.
                         if p["loginId"].as_str().is_some_and(|l| l != id) {
                             continue;
@@ -650,21 +715,19 @@ impl Engine {
                     let _ = done.send(sent);
                 }
                 () = cancel.cancelled() => {
-                    self.stop(&thread, &st, &mut rx).await;
+                    self.stop(&thread, &mut st, &mut rx).await;
                     break Err(Error::Io("Stopped.".into()));
                 }
                 () = &mut limit => {
-                    self.stop(&thread, &st, &mut rx).await;
+                    self.stop(&thread, &mut st, &mut rx).await;
                     break Err(Error::Io("The reply took longer than 30 minutes and was stopped.".into()));
                 }
             }
         };
-        // Questions still open are declined when their senders drop.
-        let mut pending = PENDING.lock().unwrap();
-        for id in &st.asks {
-            pending.remove(id);
-        }
-        drop(pending);
+        // Questions still open are cancelled when their senders drop.
+        forget(&st.asks);
+        // Idle time counts from the end of the turn, not its start.
+        self.touch();
         if st.usage != TokenUsage::default() {
             reply.usage = Some(st.usage);
         }
@@ -901,8 +964,8 @@ impl Engine {
                     push_step(reply, emit, "tool", label);
                 }
                 let rpc = self.rpc.clone();
-                let (method, p) = (method.to_owned(), p.clone());
-                tokio::spawn(async move { refuse(&rpc, id, &method, &p).await });
+                let method = method.to_owned();
+                tokio::spawn(async move { refuse(&rpc, id, &method, false).await });
                 return;
             }
         };
@@ -919,18 +982,26 @@ impl Engine {
         });
         let rpc = self.rpc.clone();
         let (method, p) = (method.to_owned(), p.clone());
-        tokio::spawn(async move {
-            let reply = rx.await.unwrap_or(None);
-            let _ = match answer(&method, &p, reply) {
-                Some(result) => rpc.respond(id, result).await,
-                None => refuse(&rpc, id, &method, &p).await,
+        st.answering.push(tokio::spawn(async move {
+            let _ = match rx.await {
+                Ok(reply) => match answer(&method, &p, reply) {
+                    Some(result) => rpc.respond(id, result).await,
+                    None => refuse(&rpc, id, &method, false).await,
+                },
+                // Still open when the turn ended or was stopped (docs §6.3).
+                Err(_) => refuse(&rpc, id, &method, true).await,
             };
-        });
+        }));
     }
 
     /// Stop: interrupt the turn, then end the commands it started, which Codex keeps running
     /// after an interrupt (docs/provider-engine.md §8), and wait briefly for the turn to end.
-    async fn stop(&self, thread: &str, st: &TurnState, rx: &mut mpsc::Receiver<Incoming>) {
+    async fn stop(&self, thread: &str, st: &mut TurnState, rx: &mut mpsc::Receiver<Incoming>) {
+        // Stop order (§8): open requests are answered first, then the turn is interrupted.
+        forget(&st.asks);
+        for answering in std::mem::take(&mut st.answering) {
+            let _ = tokio::time::timeout(STOP_CALL, answering).await;
+        }
         if let Some(turn) = &st.turn {
             let _ = self
                 .rpc
@@ -968,11 +1039,19 @@ impl Engine {
         }
         let ended = async {
             while let Some(msg) = rx.recv().await {
-                if let Incoming::Notification { method, params } = msg
-                    && method == "turn/completed"
-                    && params.pointer("/turn/id").and_then(Value::as_str) == st.turn.as_deref()
-                {
-                    return;
+                match msg {
+                    // Nobody can answer it now: it would hold the turn open.
+                    Incoming::Request { id, method, .. } => {
+                        let _ = refuse(&self.rpc, id, &method, true).await;
+                    }
+                    Incoming::Notification { method, params }
+                        if method == "turn/completed"
+                            && params.pointer("/turn/id").and_then(Value::as_str)
+                                == st.turn.as_deref() =>
+                    {
+                        return;
+                    }
+                    Incoming::Notification { .. } => {}
                 }
             }
         };
@@ -989,6 +1068,8 @@ struct TurnState {
     changes: HashMap<String, Vec<String>>,
     /// Open questions in `PENDING`.
     asks: Vec<String>,
+    /// The tasks that answer them, awaited on Stop so the answers go before the interrupt.
+    answering: Vec<tokio::task::JoinHandle<()>>,
     failed: Option<String>,
     usage: TokenUsage,
 }
@@ -1042,11 +1123,22 @@ async fn route(
             Some(tx) => tx.send(msg).await.err().map(|e| e.0),
             None => Some(msg),
         };
-        if let Some(Incoming::Request { id, method, params }) = unsent {
-            let _ = refuse(&rpc, id, &method, &params).await;
+        if let Some(Incoming::Request { id, method, .. }) = unsent {
+            let _ = refuse(&rpc, id, &method, false).await;
         }
     }
     alive.store(false, Ordering::SeqCst);
+    // Dropping the senders ends waiting turns and sign-ins now, not at their time limits.
+    routes.lock().unwrap().clear();
+    login.lock().unwrap().take();
+}
+
+/// Drops open questions from `PENDING`; their answering tasks then cancel them.
+fn forget(asks: &[String]) {
+    let mut pending = PENDING.lock().unwrap();
+    for id in asks {
+        pending.remove(id);
+    }
 }
 
 /// The answer to a request the user allowed; `None` when there is no such answer.
@@ -1077,12 +1169,14 @@ fn answer(method: &str, p: &Value, reply: Option<Value>) -> Option<Value> {
     })
 }
 
-/// Declines a request; never approves. Unknown requests get a JSON-RPC error.
-async fn refuse(rpc: &Rpc, id: Value, method: &str, _p: &Value) -> Result<()> {
+/// Declines a request; never approves. `cancel`: the turn is over or stopped, so the request
+/// also ends it. Unknown requests get a JSON-RPC error.
+async fn refuse(rpc: &Rpc, id: Value, method: &str, cancel: bool) -> Result<()> {
     let declined = match method {
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-            json!({"decision": "decline"})
+            json!({"decision": if cancel { "cancel" } else { "decline" }})
         }
+        "execCommandApproval" | "applyPatchApproval" if cancel => json!({"decision": "abort"}),
         "execCommandApproval" | "applyPatchApproval" => {
             json!({"decision": {"denied": {"rejection": "The user declined this in Orkivo."}}})
         }
@@ -1382,6 +1476,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_cancels_open_approvals_before_it_interrupts() {
+        let (e, server) = engine(concat!(
+            r#"{"type": "expect_outbound", "frame": {"id": 1, "method": "thread/start", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 1, "result": {"thread": {"id": "t1"}, "model": "m"}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 2, "method": "turn/start", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 2, "result": {"turn": {"id": "u1"}}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 0, "method": "item/commandExecution/requestApproval", "params": {"threadId": "t1", "turnId": "u1", "itemId": "c1", "command": "rm -rf build"}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 0, "result": {"decision": "cancel"}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 3, "method": "turn/interrupt", "params": {"threadId": "t1", "turnId": "u1"}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 9, "method": "item/fileChange/requestApproval", "params": {"threadId": "t1", "turnId": "u1", "itemId": "f1"}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 3, "result": {}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 4, "method": "thread/backgroundTerminals/list", "params": {"threadId": "t1"}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 4, "result": {"data": []}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 9, "result": {"decision": "cancel"}}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"method": "turn/completed", "params": {"threadId": "t1", "turn": {"id": "u1", "status": "interrupted"}}}}"#,
+            "\n",
+        ));
+        let mut c = chat(None);
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let (r, _, _) = turn(&e, &mut c, "clean up", &cancel, |ev| {
+            if matches!(ev, ChatEvent::Permission { .. }) {
+                stop.cancel();
+            }
+        })
+        .await;
+        assert_eq!(r.unwrap_err().to_string(), "Stopped.");
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_turn_ends_at_once_when_the_app_server_exits() {
+        let (e, server) = engine(concat!(
+            r#"{"type": "expect_outbound", "frame": {"id": 1, "method": "thread/start", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 1, "result": {"thread": {"id": "t1"}, "model": "m"}}}"#,
+            "\n",
+            r#"{"type": "expect_outbound", "frame": {"id": 2, "method": "turn/start", "params": "<any>"}}"#,
+            "\n",
+            r#"{"type": "emit_inbound", "frame": {"id": 2, "result": {"turn": {"id": "u1"}}}}"#,
+            "\n",
+        ));
+        let mut c = chat(None);
+        let ended = tokio::time::timeout(
+            Duration::from_secs(5),
+            turn(&e, &mut c, "hi", &CancellationToken::new(), |_| {}),
+        )
+        .await
+        .expect("the turn waited for its time limit");
+        assert_eq!(
+            ended.0.unwrap_err().to_string(),
+            "Codex stopped unexpectedly."
+        );
+        server.finish().await;
+    }
+
+    #[tokio::test]
     async fn a_saved_thread_is_resumed_once_with_the_chats_mode_and_failures_are_reported() {
         let (e, server) = engine(include_str!(
             "../../tests/fixtures/engine/codex/resume_failed.ndjson"
@@ -1564,6 +1727,31 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(cancelled.to_string(), "Sign-in cancelled.");
+        server.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_cancelled_while_codex_starts_it_opens_no_browser() {
+        let (e, server) = engine(concat!(
+            r#"{"type":"expect_outbound","frame":{"id":1,"method":"account/login/start","params":{"type":"chatgpt"}}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"id":1,"result":{"authUrl":"https://auth.openai.com/oauth/authorize?state=s9","loginId":"l9"}}}"#,
+            "\n",
+            r#"{"type":"expect_outbound","frame":{"id":2,"method":"account/login/cancel","params":{"loginId":"l9"}}}"#,
+            "\n",
+            r#"{"type":"emit_inbound","frame":{"id":2,"result":{}}}"#,
+            "\n",
+        ));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut opened = Vec::new();
+        let r = e
+            .sign_in(&cancel, Duration::from_secs(60), &mut |_| {}, |u| {
+                opened.push(u.to_owned())
+            })
+            .await;
+        assert_eq!(r.unwrap_err().to_string(), "Sign-in cancelled.");
+        assert!(opened.is_empty());
         server.finish().await;
     }
 

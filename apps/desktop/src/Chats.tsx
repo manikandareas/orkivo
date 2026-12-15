@@ -20,6 +20,18 @@ const pill = "inline-flex h-7 max-w-56 shrink-0 items-center gap-1.5 truncate ro
 type Target = { provider: ProviderKind; accountId: string | null };
 type Ask = { id: string; tool: string; step: ChatStep; detail: string; questions?: AgentQuestion[]; answer?: "allow" | "session" | "deny"; answers?: Record<string, string> };
 type Pending = ChatMsg & { asks: Ask[]; waiting?: string | null };
+/** Questions as the CLI sent them, kept only when they have the shape the form reads (untrusted). */
+const validQuestions = (raw: unknown): AgentQuestion[] | undefined => {
+  if (!Array.isArray(raw)) return undefined;
+  const text = (v: unknown) => typeof v === "string";
+  const ok = raw.filter((q): q is AgentQuestion => !!q && typeof q === "object" && text(q.question)
+    && (q.header === undefined || q.header === null || text(q.header))
+    && (q.options === undefined || q.options === null || (Array.isArray(q.options) && q.options.every((o: unknown) =>
+      !!o && typeof o === "object" && text((o as { label?: unknown }).label)))));
+  return ok.length ? ok : undefined;
+};
+/** Asked every time: leaving Plan, and Codex's extra permissions (one name for every grant). */
+const ASK_EVERY_TIME = new Set(["ExitPlanMode", "Permissions"]);
 const targetKey = (t: Target) => `${t.provider}/${t.accountId ?? ""}`;
 const baseName = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) ?? path;
 
@@ -106,8 +118,10 @@ export function Chats({ visible, startIn, focus, onActivity, onFinished, onAskin
             onRenamed={(title) => { setTitles((t) => ({ ...t, [selected]: title })); void reloadRecent(); }} />
         )}
         {selected !== NEW && (
+          // Closing would hide its Stop and approvals while the reply runs on.
           <Button variant="ghost" size="icon" className="shrink-0" aria-label={`Close ${titles[selected] ?? "chat"} tab`}
-            title="Close tab (the chat is kept)" onClick={() => close(selected)}><X aria-hidden /></Button>
+            disabled={working.includes(selected)}
+            title={working.includes(selected) ? "Stop the reply to close this tab" : "Close tab (the chat is kept)"} onClick={() => close(selected)}><X aria-hidden /></Button>
         )}
       </div>
       <div className="min-h-0 flex-1">
@@ -358,7 +372,7 @@ function Composer({ visible, busy, onSend, onSteer, onStop, footer, model, place
   const [closed, setClosed] = useState(false);
   const [active, setActive] = useState(0);
   const [skills, setSkills] = useState<{ key: string; list: Skill[] | null }>({ key: "", list: null });
-  const [found, setFound] = useState<{ query: string; files: string[] } | null>(null);
+  const [found, setFound] = useState<{ key: string; files: string[] } | null>(null);
   // `/` opens only as the first word, where Claude Code reads a Skill; `@` anywhere before the caret.
   const slash = /^\/(\S*)$/.exec(draft)?.[1];
   const at = slash === undefined ? /(?:^|\s)@([^\s@]*)$/.exec(draft.slice(0, caret))?.[1] : undefined;
@@ -372,14 +386,19 @@ function Composer({ visible, busy, onSend, onSteer, onStop, footer, model, place
   useEffect(() => {
     if (!slashOpen || !provider || asked.current === skillKey) return;
     asked.current = skillKey;
-    const done = (list: Skill[]) => setSkills({ key: skillKey, list });
+    // An answer for an account or folder left meanwhile is dropped.
+    const done = (list: Skill[]) => { if (asked.current === skillKey) setSkills({ key: skillKey, list }); };
     void api.chatSkills(provider, accountId, folder).then(done, () => done([]));
   }, [slashOpen, provider, accountId, folder, skillKey]);
+  const fileKey = `${folder ?? ""}\n${at ?? ""}`;
   useEffect(() => {
     if (at === undefined || !folder) return;
-    const t = window.setTimeout(() => void api.chatFiles(folder, at).then((list) => setFound({ query: at, files: list }), () => setFound({ query: at, files: [] })), 120);
-    return () => window.clearTimeout(t);
-  }, [at, folder]);
+    // A slower answer for an earlier query or folder must not replace a newer one.
+    let current = true;
+    const show = (files: string[]) => { if (current) setFound({ key: fileKey, files }); };
+    const t = window.setTimeout(() => void api.chatFiles(folder, at).then(show, () => show([])), 120);
+    return () => { current = false; window.clearTimeout(t); };
+  }, [at, folder, fileKey]);
 
   const put = (text: string, cursor: number) => {
     setDraft(text);
@@ -389,6 +408,7 @@ function Composer({ visible, busy, onSend, onSteer, onStop, footer, model, place
   type Entry = MenuItem & { pick: () => void };
   let entries: Entry[] = [];
   let empty = "";
+  let loading = false;
   if (slash !== undefined) {
     const own = new Set(commands.map((c) => c.name));
     const listed = skills.key === skillKey ? skills.list : null;
@@ -403,13 +423,15 @@ function Composer({ visible, busy, onSend, onSteer, onStop, footer, model, place
           disabled: busy, pick: () => put(text, text.length) };
       }),
     ], `/${slash}`).slice(0, 60);
-    empty = provider && !listed ? "Loading skills…" : "No command or skill matches.";
+    loading = !!provider && !listed;
+    empty = loading ? "Loading skills…" : "No command or skill matches.";
   } else if (at !== undefined && folder) {
-    const list = found?.query === at ? found.files : null;
+    const list = found?.key === fileKey ? found.files : null;
     entries = (list ?? []).map((f) => ({ key: `file:${f}`, label: f, group: "Files", icon: fileIcon(f), pick: () => {
       const start = caret - at.length - 1;
       put(`${draft.slice(0, start)}@${f} ${draft.slice(caret)}`, start + f.length + 2);
     } }));
+    loading = !list;
     empty = list ? "No file matches." : "Searching…";
   }
   const menuOpen = !closed && (slash !== undefined || (at !== undefined && !!folder));
@@ -459,6 +481,8 @@ function Composer({ visible, busy, onSend, onSteer, onStop, footer, model, place
         return;
       }
       if (e.key === "Escape") { e.preventDefault(); setClosed(true); return; }
+      // Still loading: Enter would send `/ti` or `@app` before its match shows.
+      if (e.key === "Enter" && !e.shiftKey && loading) { e.preventDefault(); return; }
     }
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
@@ -533,6 +557,7 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
   const [notice, setNotice] = useState("");
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
   const [panel, setPanel] = useState<"mcp" | "memory" | null>(null);
+  const [compacting, setCompacting] = useState(false);
   const end = useRef<HTMLDivElement>(null);
   // The streaming reply, also read outside state updates (a steer moves it into the chat).
   const live = useRef<Pending | null>(null);
@@ -550,7 +575,8 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
       // The reply so far and the message become part of the chat; the next reply streams on.
       const done: ChatMsg = { role: "assistant", text: p.text, steps: p.steps, error: null };
       setChat((c) => c && { ...c, messages: [...c.messages, done, { role: "user", text: ev.text, steps: [], error: null }] });
-      update({ role: "assistant", text: "", steps: [], error: null, asks: [] });
+      // Requests still waiting for an answer stay: the reply waits for them.
+      update({ role: "assistant", text: "", steps: [], error: null, asks: p.asks.filter((a) => a.answer === undefined) });
       return;
     }
     if (ev.kind === "text") return update({ ...p, text: p.text + ev.text });
@@ -562,7 +588,7 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
       void api.chatPermission(ev.id, true).catch(() => {});
       return update({ ...p, asks: [...p.asks, { id: ev.id, tool: ev.tool, step: ev.step, detail: ev.detail, answer: "session" }] });
     }
-    update({ ...p, asks: [...p.asks, { id: ev.id, tool: ev.tool, step: ev.step, detail: ev.detail, questions: ev.questions }] });
+    update({ ...p, asks: [...p.asks, { id: ev.id, tool: ev.tool, step: ev.step, detail: ev.detail, questions: validQuestions(ev.questions) }] });
   }, [update]);
 
   /** Streams one run (a reply or a compaction) into `pending`, then shows the saved chat. */
@@ -615,8 +641,9 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
       : "Later messages are removed and the AI forgets them. Files stay as they are.",
     action: "Go back",
     run: () => void api.chatRevert(id, index).then((r) => {
+      allowed.current.clear();
       setChat(r.chat);
-      setNotice(r.filesRestored === false ? "The conversation went back, but the files could not be restored: this chat's Claude had stopped." : "");
+      setNotice(r.filesRestored === false ? "The conversation went back, but the files could not be restored: this chat's Claude had stopped, or that part of the chat has no file checkpoint." : "");
       parent.current.onSaved();
     }, (e) => setError(errorMessage(e))),
   });
@@ -640,16 +667,20 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
   }, [visible, jump, chat]);
 
   const answer = (ask: Ask, choice: NonNullable<Ask["answer"]>, answers?: Record<string, string>) => {
-    if (choice === "session") allowed.current.add(ask.tool);
-    const p = live.current;
-    if (p) update({ ...p, asks: p.asks.map((a) => a.id === ask.id ? { ...a, answer: choice, answers } : a) });
-    void api.chatPermission(ask.id, choice !== "deny", answers).catch(() => {});
+    if (choice === "session" && !ASK_EVERY_TIME.has(ask.tool)) allowed.current.add(ask.tool);
+    const mark = (answer: Ask["answer"]) => {
+      const p = live.current;
+      if (p) update({ ...p, asks: p.asks.map((a) => a.id === ask.id ? { ...a, answer, answers: answer && answers } : a) });
+    };
+    mark(choice);
+    // Refused (e.g. an answer too long): the request is still open, so it can be answered again.
+    void api.chatPermission(ask.id, choice !== "deny", answers).catch((e) => { mark(undefined); setError(errorMessage(e)); });
   };
 
   // Stable, so streaming re-renders do not mint new preview URLs (the server keeps at most 64).
   const previewFile = useCallback((path: string) => api.chatFilePreview(id, path), [id]);
-  if (!visible) return null;
-  if (!chat) return <p className="p-4 text-sm text-muted-foreground">Loading…</p>;
+  // Hidden, not unmounted: drafts, attachments and open forms survive switching tabs.
+  if (!chat) return <p hidden={!visible} className="p-4 text-sm text-muted-foreground">Loading…</p>;
   const messages = chat.messages;
   // Claude cannot resume before a compaction; Codex cannot split a turn a message joined.
   const lastCompact = messages.reduce((last, m, i) => m.steps.some((st) => st.kind === "compact") ? i : last, -1);
@@ -660,18 +691,20 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
     const next = messages.slice(i + 1).find((x) => x.role === "assistant");
     return !next || next.turnId !== m.turnId;
   };
-  const setPlan = (plan: boolean) => void api.chatSetPlan(id, plan).then(setChat, (e) => setError(errorMessage(e)));
+  // "Allow in this session" holds only for the mode, Plan and account it was given under.
+  const reset = (c: CliChat) => { allowed.current.clear(); setChat(c); };
+  const setPlan = (plan: boolean) => void api.chatSetPlan(id, plan).then(reset, (e) => setError(errorMessage(e)));
   const setMcpOff = (off: boolean) => void api.chatSetMcpOff(id, off).then(setChat, (e) => setError(errorMessage(e)));
   const commands: SlashCommand[] = [
     { name: "plan", description: chat.plan ? "Turn Plan off" : "Plan first, without changing anything", disabled: !!pending, run: () => setPlan(!chat.plan) },
     ...(chat.provider === "claudeCode" ? [{ name: "mcp", description: chat.mcpOff ? "Turn MCP servers on" : "Turn MCP servers off for a faster start", disabled: !!pending, run: () => setMcpOff(!chat.mcpOff) }] : []),
     { name: "compact", description: "Summarize the conversation so far, so long chats stay fast", disabled: !!pending || !chat.session,
-      run: () => void run(chat.title, () => api.chatCompact(id, onEvent)) },
+      run: () => { setCompacting(true); void run(chat.title, () => api.chatCompact(id, onEvent)).finally(() => setCompacting(false)); } },
     { name: "mcp-status", description: "MCP servers: their state, and reconnect", run: () => setPanel("mcp") },
     { name: "memory", description: `Project memory (${chat.provider === "claudeCode" ? "CLAUDE.md" : "AGENTS.md"}) shared by this folder`, run: () => setPanel("memory") },
   ];
   return (
-    <section aria-label={`Chat: ${chat.title}`} className="flex h-full min-h-0 flex-col">
+    <section hidden={!visible} aria-label={`Chat: ${chat.title}`} className="flex h-full min-h-0 flex-col">
       <div role="log" aria-label="Messages" className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         <FilePreview.Provider value={previewFile}>
         <div className="flex flex-col gap-6 px-4 py-6">
@@ -689,24 +722,25 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
       </div>
       {error && <p role="alert" className="shrink-0 py-1 text-center text-sm text-destructive">{error}</p>}
       {notice && <p role="status" className="shrink-0 py-1 text-center text-sm text-muted-foreground">{notice}</p>}
-      <ConfirmDialog request={confirm} onCancel={() => setConfirm(null)} />
+      <ConfirmDialog request={visible ? confirm : null} onCancel={() => setConfirm(null)} />
       {reconfirm && <p className="shrink-0 text-center"><ConfirmAgain provider={chat.provider} onDone={() => { setError(""); setReconfirm(false); }} /></p>}
       <div className="w-full shrink-0 px-4 pt-2">
         <ModelPicker target={chat} model={chat.model} accountsDisabled={!!pending} side="top"
           // A removed account still names this chat's login.
           targets={targets.some((t) => targetKey(t.target) === targetKey(chat)) ? targets : [{ target: chat, label: label(chat) }, ...targets]}
           switchNote="Switching starts a new conversation with that account; the AI gets a recap of this chat."
-          onTarget={(t) => void api.chatSetAccount(id, t.provider, t.accountId).then(setChat, (err) => setError(errorMessage(err)))}
+          onTarget={(t) => void api.chatSetAccount(id, t.provider, t.accountId).then(reset, (err) => setError(errorMessage(err)))}
           onModel={(m) => void api.chatSetModel(id, m).then(setChat, (e) => setError(errorMessage(e)))}
           effort={chat.effort ?? ""} onEffort={(e) => void api.chatSetEffort(id, e).then(setChat, (err) => setError(errorMessage(err)))}>
           {(model) => (
             <Composer visible={visible} busy={!!pending} onStop={() => void api.chatStop(id)} placeholder={pending ? "Add to the running reply…" : "Reply…  / for commands and skills, @ for files"}
-              onSteer={steer} onSend={(text, files) => send(chat, text, files)} model={model}
+              // A compaction takes no messages: its summary would replace them.
+              onSteer={compacting ? undefined : steer} onSend={(text, files) => send(chat, text, files)} model={model}
               context={{ provider: chat.provider, accountId: chat.accountId, folder: chat.folder }} commands={commands}
               footer={<>
                 <span className={`${pill} hover:bg-transparent`} title={chat.folder}><FolderOpen aria-hidden className="size-3.5 shrink-0" /><span className="truncate">{baseName(chat.folder)}</span></span>
                 <ModeSelect mode={chat.runtimeMode ?? "approval-required"} disabled={!!pending}
-                  onChange={(mode, confirmed) => void api.chatSetMode(id, mode, confirmed).then(setChat, (e) => setError(errorMessage(e)))} />
+                  onChange={(mode, confirmed) => void api.chatSetMode(id, mode, confirmed).then(reset, (e) => setError(errorMessage(e)))} />
                 {chat.plan && <PlanToggle plan disabled={!!pending} onChange={setPlan} />}
                 {chat.provider === "claudeCode" && chat.mcpOff && <McpToggle off disabled={!!pending} onChange={setMcpOff} />}
                 <span className="flex-1" />
@@ -715,8 +749,8 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
           )}
         </ModelPicker>
       </div>
-      <McpStatus chatId={id} open={panel === "mcp"} onClose={() => setPanel(null)} />
-      <ProjectMemory chatId={id} provider={chat.provider} open={panel === "memory"} onClose={() => setPanel(null)} />
+      <McpStatus chatId={id} open={visible && panel === "mcp"} onClose={() => setPanel(null)} />
+      <ProjectMemory chatId={id} provider={chat.provider} open={visible && panel === "memory"} onClose={() => setPanel(null)} />
     </section>
   );
 }
@@ -753,7 +787,7 @@ function Bubble({ message, waiting, streaming = false, asks = [], onAnswer, acti
           {ask.answer === undefined ? (
             <div className="mt-2 flex flex-wrap gap-2">
               <Button size="sm" onClick={() => onAnswer?.(ask, "allow")}><Check aria-hidden /> Allow</Button>
-              <Button size="sm" variant="outline" title={`Don't ask again for ${ask.tool} in this chat until Orkivo closes`} onClick={() => onAnswer?.(ask, "session")}>Allow in this session</Button>
+              {!ASK_EVERY_TIME.has(ask.tool) && <Button size="sm" variant="outline" title={`Don't ask again for ${ask.tool} in this chat until Orkivo closes`} onClick={() => onAnswer?.(ask, "session")}>Allow in this session</Button>}
               <Button size="sm" variant="ghost" onClick={() => onAnswer?.(ask, "deny")}>Deny</Button>
             </div>
           ) : <p className="mt-1 text-xs text-muted-foreground">{{ allow: "Allowed", session: "Allowed for this session", deny: "Denied" }[ask.answer]}</p>}

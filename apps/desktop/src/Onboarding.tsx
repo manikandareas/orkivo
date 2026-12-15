@@ -216,7 +216,7 @@ export function Onboarding({ onDone, onError }: { onDone: (result: OnboardingRes
   ][step];
   const after = typingMs(copy.title) + 150;
   const namesOk = chosen.every((t) => loginOf(t.kind) !== "new" || !!added[t.kind] || isAccountName(names[t.kind] ?? ""));
-  const canContinue = !busy && (step === 0 ? chosen.length > 0 && !working : step === 1 ? namesOk : step === 2 ? !!folder : true);
+  const canContinue = !busy && (step === 0 ? chosen.length > 0 && !working : step === 1 ? namesOk && !working : step === 2 ? !!folder : true);
 
   let items: ReactNode[];
   if (!providers) {
@@ -452,10 +452,11 @@ export function SignInPanel({ docs, lines, onCode, onCancel, codeEntry = true }:
   const url = [...lines].reverse().map((l) => l.match(URL_RE)?.[0]).find(Boolean);
   const opened = useRef("");
   useEffect(() => {
-    if (!url || !OPENS_LINK_ITSELF || opened.current === url) return;
+    // Codex (no code entry) signs in through the app-server, and Orkivo opened its link already.
+    if (!url || !OPENS_LINK_ITSELF || !codeEntry || opened.current === url) return;
     opened.current = url;
     void api.openSignInPage(url).catch(() => {});
-  }, [url]);
+  }, [url, codeEntry]);
   return (
     <form className="flex animate-in flex-col gap-3 duration-200 fade-in"
       onSubmit={(e) => { e.preventDefault(); if (code.trim()) { onCode(code.trim()); setCode(""); } }}>

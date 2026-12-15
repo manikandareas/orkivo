@@ -135,12 +135,12 @@ impl Run {
         if let Some(home) = home {
             env.push((kind.home_env(), home));
         }
-        Self::terminal(&argv, &env)
+        Self::terminal(&argv, &env, &[kind.home_env()])
     }
 
-    fn terminal(argv: &[String], env: &[(&str, &str)]) -> Result<Run> {
+    fn terminal(argv: &[String], env: &[(&str, &str)], remove: &[&str]) -> Result<Run> {
         // 1000 columns: a long sign-in link is never wrapped onto two lines.
-        let p = pty::spawn(argv, &std::env::temp_dir(), env, 40, 1000)?;
+        let p = pty::spawn(argv, &std::env::temp_dir(), env, remove, 40, 1000)?;
         let (tx, rx) = mpsc::channel();
         let input: Input = Arc::new(Mutex::new(Some(p.writer)));
         let screen = Screen {
@@ -455,7 +455,25 @@ mod tests {
     }
 
     fn sh_terminal(script: &str) -> Run {
-        Run::terminal(&["/bin/sh".into(), "-c".into(), script.into()], &[]).unwrap()
+        Run::terminal(&["/bin/sh".into(), "-c".into(), script.into()], &[], &[]).unwrap()
+    }
+
+    #[test]
+    fn a_terminal_drops_removed_variables_and_sets_the_given_ones_after() {
+        let run = Run::terminal(
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                r#"echo "[$HOME][$ORKIVO_T]""#.into(),
+            ],
+            &[("ORKIVO_T", "set")],
+            &["HOME", "ORKIVO_T"],
+        )
+        .unwrap();
+        let mut lines = Vec::new();
+        run.wait(Duration::from_secs(10), |l| lines.push(l))
+            .unwrap();
+        assert_eq!(lines, ["[][set]"]);
     }
 
     #[test]

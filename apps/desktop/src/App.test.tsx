@@ -85,6 +85,12 @@ let accounts: unknown[] = [];
 let sshHosts: { id: string; name: string; destination: string; port: number | null }[] = [];
 // The confirmed CLI is gone (e.g. removed by its updater) until it is confirmed again.
 let cliGone = false;
+// Holds `chat_skills` until released; `chat_permission` fails this many times first.
+let skillsGate: Promise<void> | null = null;
+let permissionFailures = 0;
+let permissionsRefused = 0;
+// The Codex sign-in waits for the browser until the test ends.
+let codexSignInWaits = false;
 const cliGoneError = { code: "EXECUTABLE_UNTRUSTED", message: "/old/claude: cannot be resolved" };
 
 beforeEach(() => {
@@ -102,6 +108,10 @@ beforeEach(() => {
   ];
   sshHosts = [];
   cliGone = false;
+  skillsGate = null;
+  permissionFailures = 0;
+  permissionsRefused = 0;
+  codexSignInWaits = false;
   workspaces = [];
   profiles = [];
   calls = [];
@@ -299,6 +309,7 @@ beforeEach(() => {
         // Codex signs in through its app-server: Orkivo opens the page, Codex reports the end.
         if ((args as { kind: string }).kind === "codex") {
           (args as { onLine: { onmessage: (line: string) => void } }).onLine.onmessage("Sign in in your browser: https://auth.openai.com/oauth/authorize?state=t");
+          if (codexSignInWaits) return new Promise(() => {});
           return new Promise((resolve) => setTimeout(() => { codexSignedIn = true; resolve(null); }, 300));
         }
         // The CLI prints its sign-in link, then finishes once the browser page was opened.
@@ -365,8 +376,17 @@ beforeEach(() => {
         return !document.hasFocus();
       case "chat_pick_files":
         return ["/home/u/notes.txt"];
-      case "chat_skills":
-        return [{ name: "tidy", description: "Tidy the folder", source: "plugin", origin: "tidy@market" }, { name: "compact", description: "A skill named like a command", source: "account", origin: null }];
+      case "chat_skills": {
+        const skills = [{ name: "tidy", description: "Tidy the folder", source: "plugin", origin: "tidy@market" }, { name: "compact", description: "A skill named like a command", source: "account", origin: null }];
+        return skillsGate ? skillsGate.then(() => skills) : skills;
+      }
+      case "chat_permission":
+        if (permissionFailures > 0) {
+          permissionFailures -= 1;
+          permissionsRefused += 1;
+          throw { code: "INVALID_INPUT", message: "The answer is too long." };
+        }
+        return null;
       case "chat_files":
         return ["src/App.tsx"];
       case "chat_steer":
@@ -409,6 +429,17 @@ beforeEach(() => {
           return new Promise((resolve) => setTimeout(() => resolve({ id: "c1", provider: "claudeCode", accountId: null, model: "", folder: "/data/chats/files/c1", title: "t", session: "s1", updatedAt: 3,
             messages: [{ role: "user", text, steps: [], error: null }, { role: "assistant", text: "Done", steps: [], error: null, wait: { startMs: 31_000, modelMs: 95_000, mcp: ["hub"], retries: 3, reason: "overloaded, 529" } }] }), 300));
         }
+        if (text.startsWith("exit-plan:")) {
+          onEvent.onmessage({ kind: "permission", id: "p1", tool: "ExitPlanMode", step: { kind: "tool", label: "Leave Plan and start" }, detail: "1. Do it" });
+          onEvent.onmessage({ kind: "permission", id: "p2", tool: "Bash", step: { kind: "command", label: "Run ls" }, detail: "ls" });
+          return new Promise((resolve) => {
+            const timer = setInterval(() => {
+              if (calls.filter((c) => c.cmd === "chat_permission").length < 3) return;
+              clearInterval(timer);
+              resolve({ id: "c1", provider: "claudeCode", accountId: null, model: "", folder: "/data/chats/files/c1", title: "t", session: "s1", updatedAt: 3, messages: [] });
+            }, 10);
+          });
+        }
         if (text.startsWith("ask:")) {
           onEvent.onmessage({ kind: "permission", id: "q1", tool: "AskUserQuestion", step: { kind: "tool", label: "Used AskUserQuestion" }, detail: "{}",
             questions: [{ question: "Which database?", header: "DB", options: [{ label: "Postgres", description: "main" }, { label: "MySQL" }] },
@@ -416,7 +447,8 @@ beforeEach(() => {
           // The reply waits for the answer, as the real turn does.
           return new Promise((resolve) => {
             const timer = setInterval(() => {
-              if (!calls.some((c) => c.cmd === "chat_permission")) return;
+              // Waits for an answer the app accepted.
+              if (calls.filter((c) => c.cmd === "chat_permission").length <= permissionsRefused) return;
               clearInterval(timer);
               resolve({ id: "c1", provider: "claudeCode", accountId: null, model: "", folder: "/data/chats/files/c1", title: "t", session: "s1", updatedAt: 3, messages: [] });
             }, 10);
@@ -1290,6 +1322,19 @@ test("Accounts: a Codex login shows whether it is signed in, and signs in withou
   expect(await within(codex).findByText("signed in · plus")).toBeVisible();
 });
 
+test("Accounts: leaving the page cancels a sign-in still waiting for the browser", async () => {
+  codexSignInWaits = true;
+  const user = userEvent.setup();
+  render(<App />);
+  await openSettings("Accounts");
+  const codex = await screen.findByRole("list", { name: "Codex CLI accounts" });
+  await user.click(within(codex).getByRole("button", { name: /Sign in/ }));
+  await screen.findByRole("region", { name: "Sign in to cx" });
+  expect(calls.some((c) => c.cmd === "setup_cancel")).toBe(false);
+  await user.click(screen.getByRole("tab", { name: "General" }));
+  await waitFor(() => expect(calls).toContainEqual({ cmd: "setup_cancel", args: { kind: "codex" } }));
+});
+
 test("Plugins: installed, details and searchable catalog per provider account", async () => {
   const user = userEvent.setup();
   render(<App />);
@@ -1635,6 +1680,53 @@ test("Chats: Claude Code default login is preselected; the first message starts 
   await waitFor(() => expect(calls.find((c) => c.cmd === "chat_permission")?.args).toEqual({
     id: "q1", allow: true, answers: { "Which database?": "Postgres", "Which tables?": "users, logs" },
   }));
+  // Leaving Plan is asked every time: it has no "Allow in this session".
+  await user.type(screen.getByRole("textbox", { name: "Message" }), "exit-plan: go{Enter}");
+  const leave = await screen.findByRole("alertdialog", { name: "Allow: Leave Plan and start?" });
+  expect(within(leave).queryByRole("button", { name: "Allow in this session" })).toBeNull();
+  const run = screen.getByRole("alertdialog", { name: "Allow: Run ls?" });
+  expect(within(run).getByRole("button", { name: "Allow in this session" })).toBeVisible();
+  await user.click(within(leave).getByRole("button", { name: "Allow" }));
+  await user.click(within(run).getByRole("button", { name: "Deny" }));
+});
+
+test("A chat keeps its draft across tabs, waits for skills on Enter, and a refused answer can be sent again", async () => {
+  documentsDir = "/home/u/Documents";
+  localStorage.removeItem("orkivo.chats.open");
+  const user = userEvent.setup();
+  render(<App />);
+  await user.click(within(screen.getByRole("navigation", { name: "Main" })).getByRole("button", { name: "Chats" }));
+  await user.type(screen.getByRole("textbox", { name: "Message" }), "hi{Enter}");
+  await screen.findByRole("tab", { name: "hi" });
+  await within(screen.getByRole("log", { name: "Messages" })).findByText("120");
+  const box = () => screen.getByRole("textbox", { name: "Message" });
+  // Enter while the Skills load does not send the half-typed `/ti`.
+  let release = () => {};
+  skillsGate = new Promise((r) => { release = r; });
+  await user.type(box(), "/ti");
+  expect(await screen.findByText("Loading skills…")).toBeVisible();
+  await user.keyboard("{Enter}");
+  expect(calls.filter((c) => c.cmd === "chat_send")).toHaveLength(1);
+  expect(box()).toHaveValue("/ti");
+  release();
+  await screen.findByRole("option", { name: /^\/tidy/ });
+  await user.clear(box());
+  // A draft stays with its chat while another tab is open.
+  await user.type(box(), "keep me");
+  await user.click(screen.getByRole("tab", { name: "New chat" }));
+  await user.click(screen.getByRole("tab", { name: "hi" }));
+  expect(box()).toHaveValue("keep me");
+  await user.clear(box());
+  // An answer the app refuses leaves the questions open, with the reason.
+  permissionFailures = 1;
+  await user.type(box(), "ask: plan{Enter}");
+  const form = await screen.findByRole("alertdialog", { name: "The AI has questions" });
+  await user.click(within(form).getByRole("button", { name: /Postgres/ }));
+  await user.click(within(form).getByRole("button", { name: "users" }));
+  await user.click(within(form).getByRole("button", { name: "Submit" }));
+  expect(await screen.findByText("The answer is too long.")).toBeVisible();
+  await user.click(within(form).getByRole("button", { name: "Submit" }));
+  await waitFor(() => expect(calls.filter((c) => c.cmd === "chat_permission")).toHaveLength(2));
 });
 
 test("New chat starts in the Documents folder, which can be changed", async () => {

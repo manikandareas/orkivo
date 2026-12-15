@@ -1,5 +1,9 @@
 //! Provider engine (ADR 0024, docs/provider-engine.md): long-lived Codex app-server and
 //! Claude Code processes, spoken to over their own stdio protocols as T3 Code does.
+//!
+//! The runtime modes are ported from T3 Code (MIT, © 2026 T3 Tools Inc.; see
+//! THIRD_PARTY_LICENSES.md): `apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts` and
+//! `ClaudeAdapterV2.ts`.
 pub mod claude;
 pub mod codex;
 #[cfg(test)]
@@ -9,6 +13,14 @@ pub mod version;
 pub mod wire;
 
 use serde::{Deserialize, Serialize};
+
+/// Ends every CLI Orkivo keeps between replies: waiting Claude processes, the Codex sign-in and
+/// every Codex app-server (Quit, Delete all data, Uninstall). Chat replies are stopped first.
+pub fn close_all() {
+    claude::close_idle(None);
+    codex::cancel_sign_in();
+    codex::close_all();
+}
 
 /// A background terminal (Codex) or task (Claude) still running, as the task panel lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

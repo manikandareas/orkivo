@@ -1,5 +1,5 @@
 {"type": "transcript_start", "provider": "codex", "protocol": "codex.app-server", "version": "0.177.4", "scenario": "turn_text", "note": "Hand-written from frames seen with codex-cli 0.177.4 on 2026-12-14; ids and paths replaced."}
-{"type": "expect_outbound", "frame": {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "orkivo", "title": "Orkivo", "version": "<any>"}, "capabilities": {"experimentalApi": true, "optOutNotificationMethods": ["turn/diff/updated"]}}}}
+{"type": "expect_outbound", "frame": {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "orkivo", "title": "Orkivo", "version": "<any>"}, "capabilities": {"experimentalApi": true, "optOutNotificationMethods": ["turn/diff/updated", "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "process/outputDelta"]}}}}
 {"type": "emit_inbound", "frame": {"id": 1, "result": {"userAgent": "orkivo/0.177.4 (Mac OS 26.3.0; arm64)", "codexHome": "<codex home>", "platformFamily": "unix", "platformOs": "macos"}}}
 {"type": "expect_outbound", "frame": {"method": "initialized"}}
 {"type": "expect_outbound", "frame": {"id": 2, "method": "thread/start", "params": {"cwd": "/data/chat"}}}

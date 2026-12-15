@@ -74,7 +74,7 @@ Start: `<confirmed codex> app-server` with `CODEX_HOME=<account folder>` (or uns
 
 Handshake (verified in the spike):
 ```json
--> {"id":1,"method":"initialize","params":{"clientInfo":{"name":"orkivo","title":"Orkivo","version":"<v>"},"capabilities":{"experimentalApi":true,"optOutNotificationMethods":["turn/diff/updated"]}}}
+-> {"id":1,"method":"initialize","params":{"clientInfo":{"name":"orkivo","title":"Orkivo","version":"<v>"},"capabilities":{"experimentalApi":true,"optOutNotificationMethods":["turn/diff/updated","item/commandExecution/outputDelta","item/fileChange/outputDelta","process/outputDelta"]}}}
 <- {"id":1,"result":{"userAgent":"…","codexHome":"/Users/…/.codex","platformFamily":"unix","platformOs":"macos"}}
 -> {"method":"initialized"}
 -> {"id":2,"method":"account/read","params":{}}

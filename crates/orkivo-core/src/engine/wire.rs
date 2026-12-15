@@ -75,12 +75,14 @@ where
     tokio::spawn(async move {
         let mut writer = writer;
         loop {
+            // Frames queued before the close (e.g. Claude's stop_task) are still written.
             let frame = tokio::select! {
-                _ = close.cancelled() => break,
+                biased;
                 frame = out_rx.recv() => match frame {
                     Some(frame) => frame,
                     None => break,
                 },
+                _ = close.cancelled() => break,
             };
             if let Some(r) = &rec {
                 r.write("expect_outbound", &frame);
@@ -664,6 +666,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(text, "{\"id\":1}\n{\"method\":\"x\"}\n");
+    }
+
+    #[tokio::test]
+    async fn frames_queued_before_close_are_still_written() {
+        // Unbiased, the writer picked the close half the time and dropped the frame.
+        for _ in 0..20 {
+            let (client, mut server) = tokio::io::duplex(1024);
+            let (read_half, write_half) = tokio::io::split(client);
+            let close = CancellationToken::new();
+            let (out, _rx) = connect(read_half, write_half, close.clone(), None);
+            out.send(json!({"stop": 1})).await.unwrap();
+            close.cancel();
+            let mut text = String::new();
+            tokio::io::AsyncReadExt::read_to_string(&mut server, &mut text)
+                .await
+                .unwrap();
+            assert_eq!(text, "{\"stop\":1}\n");
+        }
     }
 
     #[cfg(unix)]

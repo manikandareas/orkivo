@@ -370,9 +370,11 @@ pub(crate) async fn cli_command(
     let mut cmd = tokio::process::Command::new(&exe.path);
     crate::no_window(cmd.as_std_mut());
     cmd.kill_on_drop(true);
-    if let Some(d) = config_dir {
-        cmd.env(kind.home_env(), d);
-    }
+    // The default login is the provider's own folder (`home`), never one inherited from a shell.
+    match config_dir {
+        Some(d) => cmd.env(kind.home_env(), d),
+        None => cmd.env_remove(kind.home_env()),
+    };
     Ok(cmd)
 }
 
@@ -445,29 +447,49 @@ fn parse_available(json: &[u8]) -> Result<Vec<AvailablePlugin>> {
     Ok(list.available)
 }
 
+/// The start of a file (8 KiB) as text, cut safely inside a character; `None` unless it is a
+/// regular file, since opening a FIFO would block for good.
+fn read_head(path: &Path) -> Option<String> {
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(8 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Skills in `dir`. An account's may link elsewhere (skill managers install them as links, and
+/// the CLIs follow them); a project's come with the folder, so each must stay inside it.
 fn read_skills(dir: &Path, source: &'static str, origin: Option<&str>) -> Vec<SkillItem> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return vec![];
     };
+    let root = (source == "project").then(|| dir.canonicalize().ok());
     let mut out: Vec<SkillItem> = entries
         .flatten()
-        .take(MAX_SKILLS)
         .filter_map(|e| {
-            let mut head = String::new();
-            std::fs::File::open(e.path().join("SKILL.md"))
-                .ok()?
-                .take(8 * 1024)
-                .read_to_string(&mut head)
-                .ok()?;
+            let path = e.path().join("SKILL.md");
+            if let Some(root) = &root {
+                let real = path.canonicalize().ok()?;
+                if !root.as_ref().is_some_and(|r| real.starts_with(r)) {
+                    return None;
+                }
+            }
+            let head = read_head(&path)?;
             Some(SkillItem {
                 name: frontmatter(&head, "name:")
                     .unwrap_or_else(|| e.file_name().to_string_lossy().into_owned()),
                 description: frontmatter(&head, "description:"),
                 source,
                 origin: origin.map(Into::into),
-                path: e.path().join("SKILL.md"),
+                path,
             })
         })
+        .take(MAX_SKILLS)
         .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
@@ -528,6 +550,45 @@ mod tests {
             ("bare", "plugin", Some("p@m"))
         );
         assert!(read_skills(&tmp.path().join("missing"), "account", None).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_skills_stay_in_their_folder_and_special_files_are_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (skills, outside) = (tmp.path().join("skills"), tmp.path().join("outside"));
+        let skill = |dir: &Path, name: &str, text: &str| {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join("SKILL.md"), text).unwrap();
+        };
+        skill(&skills, "plain", "---\nname: plain\n---\n");
+        // A multibyte character across the 8 KiB cut still reads.
+        skill(
+            &skills,
+            "long",
+            &format!("---\nname: long\n---\n{}é", "x".repeat(8 * 1024 - 17)),
+        );
+        skill(&outside, "linked", "---\nname: linked\n---\n");
+        std::os::unix::fs::symlink(outside.join("linked"), skills.join("linked")).unwrap();
+        std::fs::create_dir(skills.join("fifo")).unwrap();
+        let fifo = skills.join("fifo/SKILL.md");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let names = |source| -> Vec<String> {
+            read_skills(&skills, source, None)
+                .into_iter()
+                .map(|s| s.name)
+                .collect()
+        };
+        // Returns at all: the FIFO is never opened.
+        assert_eq!(names("project"), ["long", "plain"]);
+        // An account's linked skill is its own choice (skill managers install links).
+        assert_eq!(names("account"), ["linked", "long", "plain"]);
     }
 
     #[tokio::test]
@@ -651,10 +712,8 @@ pub fn preview_skill(source_dir: &str) -> Result<SkillPreview> {
     if !files.iter().any(|f| f == Path::new("SKILL.md")) {
         return Err(Error::InvalidInput("the folder has no SKILL.md".into()));
     }
-    let mut skill_md = String::new();
-    std::fs::File::open(src.join("SKILL.md"))?
-        .take(8 * 1024)
-        .read_to_string(&mut skill_md)?;
+    let skill_md = read_head(&src.join("SKILL.md"))
+        .ok_or_else(|| Error::InvalidInput("SKILL.md cannot be read".into()))?;
     let description = frontmatter(&skill_md, "description:");
     Ok(SkillPreview {
         name,

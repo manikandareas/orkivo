@@ -1,5 +1,8 @@
 //! JSON-RPC 2.0 over a JSON-lines transport, as `codex app-server` speaks it: frames carry no
 //! `"jsonrpc"` field, and the server sends requests of its own (approvals, questions).
+//!
+//! Ported from T3 Code (MIT, © 2026 T3 Tools Inc.; see THIRD_PARTY_LICENSES.md):
+//! `packages/effect-codex-app-server`.
 use super::wire::Outbox;
 use crate::Error;
 use serde_json::{Value, json};
