@@ -4,6 +4,27 @@ All notable changes to Orkivo are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+### Added
+- Chats run on the providers' own protocols (`codex app-server`, and Claude Code's control protocol), so both providers now work the same way: the **Permissions** chip (Ask first, Accept edits, Auto, Full access) and **Plan** apply to Claude chats too, and Claude can run commands after you allow them.
+- Chats: send a message to a running reply and the AI reads it as it works; **Fork** a chat from any reply; **Go back here** removes later messages (Claude also restores files where it kept a checkpoint); `/compact` summarizes a long chat; rename a chat from its tab.
+- Chats: **Tasks** under the message box lists commands a reply left running and stops them.
+- Chats: type `/` for commands and the account's Skills, and `@` to mention a file in the chat's folder; `/mcp-status` shows and reconnects MCP servers and `/memory` opens the folder's CLAUDE.md or AGENTS.md.
+- Codex accounts sign in through Codex itself, without a terminal.
+
+### Changed
+- The message box was redesigned: one chip picks the account, model and reasoning level, and rarely used settings moved into the `/` menu.
+
+### Fixed
+- **Stop** answers any open approval before it interrupts, and a message sent to the reply just before Stop no longer runs afterwards.
+- A chat no longer hangs when Codex exits during a reply or a sign-in.
+- Codex chats could stall on commands with a lot of output.
+- **Allow in this session** no longer carries over to leaving Plan or to another permission mode or account.
+- A subagent's text no longer appears inside Claude's reply.
+- Signing in to Codex no longer opens the browser twice on Windows, or at all after you cancelled; leaving **Accounts** cancels a sign-in that is still waiting.
+- Accounts using the default login no longer pick up `CLAUDE_CONFIG_DIR` or `CODEX_HOME` from the environment Orkivo started in.
+- A project's Skills folder can no longer make Orkivo read files outside it or hang on a special file.
+- Two commands on the same chat (for example a reply and a rename) can no longer overwrite each other.
+
 ## [0.4.2] - 2026-12-14
 
 ### Fixed

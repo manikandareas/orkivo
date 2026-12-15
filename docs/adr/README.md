@@ -13,4 +13,4 @@ Create numbered ADRs as decisions are validated. Each ADR records context, decis
 [ADR 0021](0021-first-run-onboarding.md) adds first-run onboarding: detect or install Claude Code / Codex with their official installers, sign in through the CLI, pick a login and a first project.
 [ADR 0022](0022-mcp-servers-in-settings.md) adds Settings → MCP: list each account's MCP servers and install one into several accounts through the provider CLI.
 [ADR 0023](0023-system-notifications.md) adds system notifications while Orkivo is not the active window, for every notice that shows a toast.
-[ADR 0024](0024-provider-engine.md) (accepted, not implemented) talks to `codex app-server` and Claude Code's control protocol directly, as T3 Code does; the plan is in [provider-engine.md](../provider-engine.md).
+[ADR 0024](0024-provider-engine.md) (accepted, implemented; Windows not yet validated) talks to `codex app-server` and Claude Code's control protocol directly, as T3 Code does; the plan is in [provider-engine.md](../provider-engine.md).

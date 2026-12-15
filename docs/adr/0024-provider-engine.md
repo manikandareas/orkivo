@@ -1,6 +1,6 @@
 # ADR 0024: Provider engine on the CLIs' own protocols (T3 Code style)
 
-Status: Accepted by the human (2026-12-14); not implemented · Date: 2026-12-14 · Supersedes [ADR 0008](0008-codex-connections-and-app-server.md) · Amends [ADR 0020](0020-chats-through-provider-clis.md), [ADR 0021](0021-first-run-onboarding.md)
+Status: Accepted by the human (2026-12-14); implemented on Linux and macOS, not yet validated on Windows (open items in [provider-engine.md](../provider-engine.md)) · Date: 2026-12-14 · Supersedes [ADR 0008](0008-codex-connections-and-app-server.md) · Amends [ADR 0020](0020-chats-through-provider-clis.md), [ADR 0021](0021-first-run-onboarding.md)
 
 ## Context
 Chats run `codex exec` once per message and Claude Code in `-p` stream-json mode with an MCP helper for approvals (ADR 0020). That leaves out features the CLIs have: Codex approvals and permission modes, steering, background terminals and tasks, interrupt without killing the process, fork, revert, compact and in-band sign-in state. The maintainer wants these to work in Orkivo, stable, and the same way for both providers.
