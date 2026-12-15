@@ -24,6 +24,21 @@ All notable changes to Orkivo are listed here. The format follows [Keep a Change
 - Accounts using the default login no longer pick up `CLAUDE_CONFIG_DIR` or `CODEX_HOME` from the environment Orkivo started in.
 - A project's Skills folder can no longer make Orkivo read files outside it or hang on a special file.
 - Two commands on the same chat (for example a reply and a rename) can no longer overwrite each other.
+- A CLI that is too old for chats now shows an **Update** button that runs its installer and checks the new version, instead of only an error.
+- A reply you stopped is marked as stopped, not shown as an error.
+- **Fork** no longer carries **Full access** over to the new chat; it starts at **Ask first**.
+- A chat that switches account or loses its session keeps its context: the earlier conversation is passed to the new session, and a Claude session that can no longer be loaded is replaced and the message is sent again.
+- `/skill` mentions inside code are ignored, and the five-Skill limit counts only Skills that are installed. A chat no longer lists other workspaces' project Skills.
+- **Account default** uses the model that is actually the account's default.
+- Closing a chat tab stops the provider from sending updates for it, and switching a chat's account stops commands the old session left running.
+- Windows: the model list for Codex accounts loads.
+- Claude: changing **Permissions** or **Plan** between replies applies to the next reply, and a reply Claude starts by itself (for example after a background task) is no longer cut off.
+- `/` and `@` menus: typing with an input method (IME) no longer picks an item, the mouse selects only when it moves, and picking a file replaces the whole word and quotes paths with spaces.
+- The model picker cannot be changed while a reply runs, and its radio groups work with the arrow keys.
+- **Go back here**, **Fork** and rename can no longer run twice or during a reply; **Tasks** shows when a stop fails.
+- File icons for names such as `.env.local`, `tsconfig.app.json`, `Dockerfile.dev` and `vite.config.ts`.
+- Approval details and questions that are too long are cut with a visible note or refused, instead of growing without limit.
+- Temporary files and sign-in terminals use Orkivo's data folder instead of `/tmp`.
 
 ## [0.4.2] - 2026-12-14
 

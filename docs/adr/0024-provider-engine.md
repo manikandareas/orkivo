@@ -15,6 +15,7 @@ Three options were tried on 2026-12-14 (macOS arm64, codex-cli 0.177.4, Claude C
 - Codex sign-in moves from `codex login` on a PTY to `account/login/start`; Claude keeps `claude auth login`.
 - Supported CLI versions: from codex-cli 0.174.0 and Claude Code 2.1.332, the versions Orkivo has been checked with; below that the chat asks for an update.
 - User shell commands through Codex's `thread/shellCommand` (`!` in the composer) are left out (decided 2026-12-14).
+- The chat composer is one box with one chip for account, model and reasoning; rarely used settings are `/` commands (`/plan`, `/mcp`, `/compact`, `/mcp-status`, `/memory`) listed with the account's Skills, and `@` mentions a file of the chat folder. The bar under the box keeps the folder, the Permissions chip (where Full access shows) and Tasks; Plan and MCP off show there only while they are on (built 2026-12-15).
 - Delivered in phases P0–P5 with gates, as described in [provider-engine.md](../provider-engine.md).
 
 ## Alternatives
