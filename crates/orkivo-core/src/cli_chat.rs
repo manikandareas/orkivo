@@ -556,6 +556,7 @@ pub async fn send(
     validate_dir(&chat.folder)?;
     // A missing or replaced CLI fails here with its code, before the message is stored.
     cli_command(store, chat.provider, home).await?;
+    let skills = resolve_skills(store, &chat, home, text).await?;
     let private = private_dir(dir, &chat.id);
     let copied = copy_attachments(&private, attachments)?;
     let names: Vec<String> = copied
@@ -598,6 +599,7 @@ pub async fn send(
         &mut chat,
         home,
         Some(&prompt),
+        &skills,
         extra.as_deref(),
         cancel,
         &mut reply,
@@ -611,6 +613,112 @@ pub async fn send(
     chat.updated_at = now_ms();
     save(dir, &chat)?;
     Ok(chat)
+}
+
+const MAX_SKILLS_PER_MESSAGE: usize = 5;
+
+/// `$name` words of a message, as Codex marks a Skill (at most 5, each once).
+fn skill_mentions(text: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    for word in text.split_whitespace() {
+        let Some(name) = word.strip_prefix('$') else {
+            continue;
+        };
+        let name = name.trim_end_matches(|c: char| ".,;:!?)".contains(c));
+        let ok = !name.is_empty()
+            && name.len() <= 128
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_:".contains(c));
+        if ok && !out.contains(&name) {
+            out.push(name);
+            if out.len() == MAX_SKILLS_PER_MESSAGE {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Codex invokes a Skill as its own input item with the `SKILL.md` path: each `$name` of the
+/// message that names one of the chat account's Skills becomes one (other `$words` stay text).
+/// Claude Code reads `/<name>` at the start of the text instead, so it needs none.
+async fn resolve_skills(
+    store: &Store,
+    chat: &Chat,
+    home: Option<&str>,
+    text: &str,
+) -> Result<Vec<(String, PathBuf)>> {
+    let names = skill_mentions(text);
+    if names.is_empty() || chat.provider != ProviderKind::Codex {
+        return Ok(vec![]);
+    }
+    let installed =
+        crate::inventory::chat_skills(store, chat.provider, home, Some(&chat.folder)).await?;
+    Ok(names
+        .into_iter()
+        .filter_map(|n| installed.iter().find(|s| s.name == n))
+        .map(|s| (s.name.clone(), s.path.clone()))
+        .collect())
+}
+
+const MAX_FILE_RESULTS: usize = 50;
+const MAX_FILES_SCANNED: usize = 20_000;
+const SKIPPED_DIRS: [&str; 8] = [
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".venv",
+    "__pycache__",
+];
+
+/// Files in `folder` whose relative path contains `query` (any case), for `@` in the composer:
+/// shallow ones first, symlinks not followed, bounded in what is read and returned.
+pub fn find_files(folder: &str, query: &str) -> Result<Vec<String>> {
+    if query.len() > 200 {
+        return Err(Error::InvalidInput("The search is too long.".into()));
+    }
+    let root = validate_dir(folder)?;
+    let query = query.to_lowercase();
+    let mut out = Vec::new();
+    let mut scanned = 0;
+    let mut queue = std::collections::VecDeque::from([root.clone()]);
+    while let Some(dir) = queue.pop_front() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            scanned += 1;
+            if scanned > MAX_FILES_SCANNED {
+                return Ok(out);
+            }
+            let Ok(kind) = e.file_type() else { continue };
+            let name = e.file_name().to_string_lossy().into_owned();
+            if kind.is_dir() {
+                if !SKIPPED_DIRS.contains(&name.as_str()) {
+                    queue.push_back(e.path());
+                }
+            } else if kind.is_file() {
+                let Ok(rel) = e.path().strip_prefix(&root).map(|r| r.to_path_buf()) else {
+                    continue;
+                };
+                // `/` on every platform: the AI reads it as a path relative to the chat folder.
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if rel.to_lowercase().contains(&query) {
+                    out.push(rel);
+                    if out.len() == MAX_FILE_RESULTS {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Compacts the chat's conversation in the provider (docs §6.4), streamed like a reply. The chat
@@ -636,7 +744,15 @@ pub async fn compact(
         ..Default::default()
     };
     let outcome = run(
-        store, &mut chat, home, None, None, cancel, &mut reply, &mut emit,
+        store,
+        &mut chat,
+        home,
+        None,
+        &[],
+        None,
+        cancel,
+        &mut reply,
+        &mut emit,
     )
     .await;
     match outcome {
@@ -696,6 +812,7 @@ async fn run(
     chat: &mut Chat,
     home: Option<&str>,
     prompt: Option<&str>,
+    skills: &[(String, PathBuf)],
     extra_dir: Option<&str>,
     cancel: &CancellationToken,
     reply: &mut Message,
@@ -707,7 +824,7 @@ async fn run(
     if chat.provider == ProviderKind::Codex {
         let engine = codex::engine(store, home).await?;
         return engine
-            .turn(chat, prompt, cancel, &mut steer, reply, emit)
+            .turn(chat, prompt, skills, cancel, &mut steer, reply, emit)
             .await;
     }
     let (text, user) = match prompt {
@@ -1329,5 +1446,34 @@ mod tests {
         .unwrap_err();
         assert!(matches!(e, Error::ExecutableUntrusted(_)), "{e:?}");
         assert!(get(data.path(), &c.id).unwrap().messages.is_empty());
+    }
+
+    #[test]
+    fn finds_files_for_mentions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src/deep")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/x")).unwrap();
+        std::fs::write(root.join("App.tsx"), "").unwrap();
+        std::fs::write(root.join("src/deep/app.rs"), "").unwrap();
+        std::fs::write(root.join("node_modules/x/app.js"), "").unwrap();
+        let folder = root.to_str().unwrap();
+        assert_eq!(
+            find_files(folder, "APP").unwrap(),
+            ["App.tsx", "src/deep/app.rs"],
+            "shallow first, any case, skipped folders left out"
+        );
+        assert_eq!(find_files(folder, "").unwrap().len(), 2);
+        assert!(find_files("relative", "a").is_err());
+        assert!(find_files(folder, &"a".repeat(201)).is_err());
+    }
+
+    #[test]
+    fn skill_mentions_are_dollar_words() {
+        assert_eq!(
+            skill_mentions("$tdd then $pdf, $tdd and $ $5 cost$x $a/b"),
+            ["tdd", "pdf", "5"]
+        );
+        assert_eq!(skill_mentions("$a $b $c $d $e $f").len(), 5);
     }
 }

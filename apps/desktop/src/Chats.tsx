@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { documentDir } from "@tauri-apps/api/path";
-import { ArrowUp, BookOpen, Check, ChevronDown, FileText, FolderOpen, GitFork, Globe, ListChecks, LoaderCircle, Lock, LockOpen, Pencil, PencilLine, Plug, Plus, RefreshCw, Search, Shrink, Square, SquareTerminal, Trash2, Undo2, X } from "lucide-react";
+import { ArrowUp, Check, ChevronDown, FileText, FolderOpen, GitFork, Globe, ListChecks, LoaderCircle, Lock, LockOpen, Pencil, PencilLine, Plug, Plus, RefreshCw, Search, Shrink, Square, SquareTerminal, Trash2, Undo2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog, Dialog, DialogContent, type ConfirmRequest } from "@/components/ui/dialog";
 import { ConfirmAgain, ModelPicker } from "@/ModelSelect";
 import { FilePreview, Markdown } from "@/Markdown";
-import { api, type AgentQuestion, type ChatTask, type CliChatEvent, errorMessage, type McpServerStatus, PROVIDERS, type Account, type ChatMsg, type ChatStep, type ChatWait, type CliChat, type CliChatSummary, needsReconfirm, type ProviderKind, type RuntimeMode } from "@/ipc";
+import { fileIcon } from "@/fileIcons";
+import { filterItems, type MenuItem, menuOptionId, type SlashCommand, SlashMenu } from "@/SlashMenu";
+import { api, type AgentQuestion, type ChatTask, type CliChatEvent, errorMessage, type McpServerStatus, PROVIDERS, type Account, type ChatMsg, type ChatStep, type ChatWait, type CliChat, type CliChatSummary, needsReconfirm, type ProviderKind, type RuntimeMode, type Skill } from "@/ipc";
 
 const OPEN_KEY = "orkivo.chats.open";
 const MCP_OFF_KEY = "orkivo.chats.mcpOff";
@@ -14,8 +16,6 @@ const NEW = "new";
 const STEP_ICONS = { read: FileText, edit: PencilLine, search: Search, web: Globe, command: SquareTerminal, tool: Plug, compact: Shrink } as const;
 /** An item of the bar under the composer: quiet until hovered. */
 const pill = "inline-flex h-7 max-w-56 shrink-0 items-center gap-1.5 truncate rounded-md px-2 text-xs text-muted-foreground outline-none hover:bg-accent hover:text-accent-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50";
-/** An icon-only item of that bar. */
-const barIcon = "size-7 rounded-md text-muted-foreground hover:text-accent-foreground";
 
 type Target = { provider: ProviderKind; accountId: string | null };
 type Ask = { id: string; tool: string; step: ChatStep; detail: string; questions?: AgentQuestion[]; answer?: "allow" | "session" | "deny"; answers?: Record<string, string> };
@@ -159,6 +159,7 @@ function Home({ initialFolder, visible, targets, recent, label, onOpen, onStart,
   const [mcpOff, setMcpOff] = useState(() => localStorage.getItem(MCP_OFF_KEY) === "1");
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
   const chosen = targets.find((t) => targetKey(t.target) === key)?.target ?? targets[0]?.target;
+  const toggleMcp = (off: boolean) => { setMcpOff(off); localStorage.setItem(MCP_OFF_KEY, off ? "1" : "0"); };
 
   const start = async (text: string, files: string[]) => {
     if (!chosen) return false;
@@ -191,14 +192,15 @@ function Home({ initialFolder, visible, targets, recent, label, onOpen, onStart,
         {chosen && <ModelPicker targets={targets} target={chosen} model={model} onModel={(m) => { setModel(m); setEffort(""); }}
           effort={effort} onEffort={setEffort} onTarget={(t) => { setKey(targetKey(t)); setModel(""); setEffort(""); }}>
           {(modelChip) => (
-            <Composer visible={visible} busy={busy} autoFocus onSend={start} blocked={folder ? undefined : "Choose a folder first"} placeholder="Ask anything, or drop files here…"
-              model={modelChip}
+            <Composer visible={visible} busy={busy} autoFocus onSend={start} blocked={folder ? undefined : "Choose a folder first"} placeholder="Ask anything  / for commands and skills, @ for files"
+              model={modelChip} context={{ provider: chosen.provider, accountId: chosen.accountId, folder }}
+              commands={chosen.provider === "claudeCode" ? [{ name: "mcp", description: mcpOff ? "Turn MCP servers on" : "Turn MCP servers off for a faster start", run: () => toggleMcp(!mcpOff) }] : []}
               footer={<>
                 <button type="button" className={`${pill} ${folder ? "" : "text-foreground ring-1 ring-brand"}`}
                   title={folder ?? "Required: the folder where the AI reads and saves files"} onClick={() => void pickFolder()}>
                   <FolderOpen aria-hidden className="size-3.5 shrink-0" />{folder ? baseName(folder) : "Choose folder *"}
                 </button>
-                {chosen.provider === "claudeCode" && <McpToggle off={mcpOff} onChange={(off) => { setMcpOff(off); localStorage.setItem(MCP_OFF_KEY, off ? "1" : "0"); }} />}
+                {chosen.provider === "claudeCode" && mcpOff && <McpToggle off onChange={toggleMcp} />}
               </>} />
           )}
         </ModelPicker>}
@@ -327,8 +329,12 @@ function ModeSelect({ mode, disabled, onChange }: { mode: RuntimeMode; disabled?
 }
 
 /** Message box with attachments (📎 or drag and drop); `onSend` resolves true when sent. */
-function Composer({ visible, busy, onSend, onSteer, onStop, footer, model, placeholder, autoFocus, blocked }: {
+function Composer({ visible, busy, onSend, onSteer, onStop, footer, model, placeholder, autoFocus, blocked, commands = [], context }: {
   visible: boolean;
+  /** What `/` lists before the account's Skills. */
+  commands?: SlashCommand[];
+  /** Whose Skills `/` lists, and the folder `@` searches. */
+  context?: { provider: ProviderKind; accountId: string | null; folder: string | null };
   /** While busy: sends the text to the running reply (no attachments). */
   onSteer?: (text: string) => Promise<boolean>;
   /** Why sending is not possible yet (Send is disabled and shows it). */
@@ -346,6 +352,69 @@ function Composer({ visible, busy, onSend, onSteer, onStop, footer, model, place
   const [draft, setDraft] = useState("");
   const [files, setFiles] = useState<string[]>([]);
   const [dragging, setDragging] = useState(false);
+  const box = useRef<HTMLTextAreaElement>(null);
+  const [caret, setCaret] = useState(0);
+  // Esc hides the menu until the text changes.
+  const [closed, setClosed] = useState(false);
+  const [active, setActive] = useState(0);
+  const [skills, setSkills] = useState<{ key: string; list: Skill[] | null }>({ key: "", list: null });
+  const [found, setFound] = useState<{ query: string; files: string[] } | null>(null);
+  // `/` opens only as the first word, where Claude Code reads a Skill; `@` anywhere before the caret.
+  const slash = /^\/(\S*)$/.exec(draft)?.[1];
+  const at = slash === undefined ? /(?:^|\s)@([^\s@]*)$/.exec(draft.slice(0, caret))?.[1] : undefined;
+  const provider = context?.provider;
+  const accountId = context?.accountId ?? null;
+  const folder = context?.folder ?? null;
+  const skillKey = provider ? `${provider}/${accountId ?? ""}/${folder ?? ""}` : "";
+  const slashOpen = slash !== undefined;
+  // Read once per account and folder while the composer lives.
+  const asked = useRef("");
+  useEffect(() => {
+    if (!slashOpen || !provider || asked.current === skillKey) return;
+    asked.current = skillKey;
+    const done = (list: Skill[]) => setSkills({ key: skillKey, list });
+    void api.chatSkills(provider, accountId, folder).then(done, () => done([]));
+  }, [slashOpen, provider, accountId, folder, skillKey]);
+  useEffect(() => {
+    if (at === undefined || !folder) return;
+    const t = window.setTimeout(() => void api.chatFiles(folder, at).then((list) => setFound({ query: at, files: list }), () => setFound({ query: at, files: [] })), 120);
+    return () => window.clearTimeout(t);
+  }, [at, folder]);
+
+  const put = (text: string, cursor: number) => {
+    setDraft(text);
+    setCaret(cursor);
+    requestAnimationFrame(() => { box.current?.focus(); box.current?.setSelectionRange(cursor, cursor); });
+  };
+  type Entry = MenuItem & { pick: () => void };
+  let entries: Entry[] = [];
+  let empty = "";
+  if (slash !== undefined) {
+    const own = new Set(commands.map((c) => c.name));
+    const listed = skills.key === skillKey ? skills.list : null;
+    entries = filterItems<Entry>([
+      ...commands.map((c) => ({ key: `cmd:${c.name}`, label: `/${c.name}`, description: c.description, group: "Commands", disabled: c.disabled, // No refocus: a command may open a dialog, which takes the focus.
+        pick: () => { setDraft(""); setCaret(0); c.run(); } })),
+      // Codex marks a Skill with `$name` (the backend sends it as a Skill); Claude Code reads `/name`.
+      ...(listed ?? []).filter((k) => !own.has(k.name)).map((k) => {
+        const text = provider === "codex" ? `$${k.name} ` : `/${k.name} `;
+        return { key: `skill:${k.source}:${k.origin ?? ""}:${k.name}`, label: `/${k.name}`, description: k.description, group: "Skills",
+          badge: k.source === "plugin" ? k.origin?.split("@")[0] : k.source === "project" ? "project" : null,
+          disabled: busy, pick: () => put(text, text.length) };
+      }),
+    ], `/${slash}`).slice(0, 60);
+    empty = provider && !listed ? "Loading skills…" : "No command or skill matches.";
+  } else if (at !== undefined && folder) {
+    const list = found?.query === at ? found.files : null;
+    entries = (list ?? []).map((f) => ({ key: `file:${f}`, label: f, group: "Files", icon: fileIcon(f), pick: () => {
+      const start = caret - at.length - 1;
+      put(`${draft.slice(0, start)}@${f} ${draft.slice(caret)}`, start + f.length + 2);
+    } }));
+    empty = list ? "No file matches." : "Searching…";
+  }
+  const menuOpen = !closed && (slash !== undefined || (at !== undefined && !!folder));
+  const current = Math.min(active, Math.max(0, entries.length - 1));
+  const edit = (text: string, cursor: number) => { setDraft(text); setCaret(cursor); setClosed(false); setActive(0); };
   const add = (paths: string[]) => setFiles((f) => [...f, ...paths.filter((p) => !f.includes(p))].slice(0, 10));
   useEffect(() => {
     if (!visible) return;
@@ -377,6 +446,20 @@ function Composer({ visible, busy, onSend, onSteer, onStop, footer, model, place
     if (!(await onSend(text, attached))) { setDraft(text); setFiles(attached); }
   };
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (menuOpen && !e.nativeEvent.isComposing) {
+      if ((e.key === "ArrowDown" || e.key === "ArrowUp") && entries.length) {
+        e.preventDefault();
+        setActive((current + (e.key === "ArrowDown" ? 1 : -1) + entries.length) % entries.length);
+        return;
+      }
+      // Nothing matched: Enter sends the text as written (the provider may know the command).
+      if (((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") && entries[current]) {
+        e.preventDefault();
+        if (!entries[current].disabled) entries[current].pick();
+        return;
+      }
+      if (e.key === "Escape") { e.preventDefault(); setClosed(true); return; }
+    }
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       void send();
@@ -398,8 +481,13 @@ function Composer({ visible, busy, onSend, onSteer, onStop, footer, model, place
             ))}
           </ul>
         )}
-        <textarea aria-label="Message" rows={Math.min(10, Math.max(2, draft.split("\n").length))} value={draft} autoFocus={autoFocus}
-          onChange={(e) => setDraft(e.target.value)} onKeyDown={onKey} placeholder={placeholder}
+        {menuOpen && <SlashMenu id="composer-menu" label={slash !== undefined ? "Commands and skills" : "Files"} items={entries} active={current} empty={empty}
+          onPick={(item) => (item as Entry).pick()} onHover={setActive} />}
+        <textarea ref={box} aria-label="Message" rows={Math.min(10, Math.max(2, draft.split("\n").length))} value={draft} autoFocus={autoFocus}
+          aria-autocomplete="list" aria-controls={menuOpen ? "composer-menu" : undefined}
+          aria-activedescendant={menuOpen && entries[current] ? menuOptionId(entries[current].key) : undefined}
+          onChange={(e) => edit(e.target.value, e.target.selectionStart)} onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
+          onBlur={() => setClosed(true)} onFocus={() => setClosed(false)} onKeyDown={onKey} placeholder={placeholder}
           className="max-h-72 w-full resize-none bg-transparent px-4 pt-4 pb-1 text-[15px] leading-relaxed outline-none placeholder:text-muted-foreground" />
         <div className="flex min-w-0 items-center gap-1 px-2 pb-2">
           <Button type="button" variant="ghost" size="icon" className="shrink-0 rounded-full" aria-label="Attach files" title="Attach files (or drag them here)"
@@ -444,6 +532,7 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
   const [reconfirm, setReconfirm] = useState(false);
   const [notice, setNotice] = useState("");
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
+  const [panel, setPanel] = useState<"mcp" | "memory" | null>(null);
   const end = useRef<HTMLDivElement>(null);
   // The streaming reply, also read outside state updates (a steer moves it into the chat).
   const live = useRef<Pending | null>(null);
@@ -571,6 +660,16 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
     const next = messages.slice(i + 1).find((x) => x.role === "assistant");
     return !next || next.turnId !== m.turnId;
   };
+  const setPlan = (plan: boolean) => void api.chatSetPlan(id, plan).then(setChat, (e) => setError(errorMessage(e)));
+  const setMcpOff = (off: boolean) => void api.chatSetMcpOff(id, off).then(setChat, (e) => setError(errorMessage(e)));
+  const commands: SlashCommand[] = [
+    { name: "plan", description: chat.plan ? "Turn Plan off" : "Plan first, without changing anything", disabled: !!pending, run: () => setPlan(!chat.plan) },
+    ...(chat.provider === "claudeCode" ? [{ name: "mcp", description: chat.mcpOff ? "Turn MCP servers on" : "Turn MCP servers off for a faster start", disabled: !!pending, run: () => setMcpOff(!chat.mcpOff) }] : []),
+    { name: "compact", description: "Summarize the conversation so far, so long chats stay fast", disabled: !!pending || !chat.session,
+      run: () => void run(chat.title, () => api.chatCompact(id, onEvent)) },
+    { name: "mcp-status", description: "MCP servers: their state, and reconnect", run: () => setPanel("mcp") },
+    { name: "memory", description: `Project memory (${chat.provider === "claudeCode" ? "CLAUDE.md" : "AGENTS.md"}) shared by this folder`, run: () => setPanel("memory") },
+  ];
   return (
     <section aria-label={`Chat: ${chat.title}`} className="flex h-full min-h-0 flex-col">
       <div role="log" aria-label="Messages" className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
@@ -593,7 +692,7 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
       <ConfirmDialog request={confirm} onCancel={() => setConfirm(null)} />
       {reconfirm && <p className="shrink-0 text-center"><ConfirmAgain provider={chat.provider} onDone={() => { setError(""); setReconfirm(false); }} /></p>}
       <div className="w-full shrink-0 px-4 pt-2">
-        <ModelPicker target={chat} model={chat.model} accountsDisabled={!!pending}
+        <ModelPicker target={chat} model={chat.model} accountsDisabled={!!pending} side="top"
           // A removed account still names this chat's login.
           targets={targets.some((t) => targetKey(t.target) === targetKey(chat)) ? targets : [{ target: chat, label: label(chat) }, ...targets]}
           switchNote="Switching starts a new conversation with that account; the AI gets a recap of this chat."
@@ -601,27 +700,23 @@ function ChatView({ id, visible, jump = 0, label, targets, takeFirst, onTitle, o
           onModel={(m) => void api.chatSetModel(id, m).then(setChat, (e) => setError(errorMessage(e)))}
           effort={chat.effort ?? ""} onEffort={(e) => void api.chatSetEffort(id, e).then(setChat, (err) => setError(errorMessage(err)))}>
           {(model) => (
-            <Composer visible={visible} busy={!!pending} onStop={() => void api.chatStop(id)} placeholder={pending ? "Add to the running reply…" : "Reply…"}
+            <Composer visible={visible} busy={!!pending} onStop={() => void api.chatStop(id)} placeholder={pending ? "Add to the running reply…" : "Reply…  / for commands and skills, @ for files"}
               onSteer={steer} onSend={(text, files) => send(chat, text, files)} model={model}
+              context={{ provider: chat.provider, accountId: chat.accountId, folder: chat.folder }} commands={commands}
               footer={<>
                 <span className={`${pill} hover:bg-transparent`} title={chat.folder}><FolderOpen aria-hidden className="size-3.5 shrink-0" /><span className="truncate">{baseName(chat.folder)}</span></span>
                 <ModeSelect mode={chat.runtimeMode ?? "approval-required"} disabled={!!pending}
                   onChange={(mode, confirmed) => void api.chatSetMode(id, mode, confirmed).then(setChat, (e) => setError(errorMessage(e)))} />
-                <PlanToggle plan={!!chat.plan} disabled={!!pending}
-                  onChange={(plan) => void api.chatSetPlan(id, plan).then(setChat, (e) => setError(errorMessage(e)))} />
-                {chat.provider === "claudeCode" && <McpToggle off={!!chat.mcpOff} disabled={!!pending}
-                  onChange={(off) => void api.chatSetMcpOff(id, off).then(setChat, (e) => setError(errorMessage(e)))} />}
+                {chat.plan && <PlanToggle plan disabled={!!pending} onChange={setPlan} />}
+                {chat.provider === "claudeCode" && chat.mcpOff && <McpToggle off disabled={!!pending} onChange={setMcpOff} />}
                 <span className="flex-1" />
                 <TasksButton chatId={id} visible={visible} busy={!!pending} />
-                <Button type="button" variant="ghost" size="icon" className={barIcon} aria-label="Compact" disabled={!!pending || !chat.session}
-                  title="Compact: summarize the conversation so far, so long chats stay fast and within the model's limits"
-                  onClick={() => void run(chat.title, () => api.chatCompact(id, onEvent))}><Shrink aria-hidden /></Button>
-                <McpStatus chatId={id} />
-                <ProjectMemory chatId={id} provider={chat.provider} />
               </>} />
           )}
         </ModelPicker>
       </div>
+      <McpStatus chatId={id} open={panel === "mcp"} onClose={() => setPanel(null)} />
+      <ProjectMemory chatId={id} provider={chat.provider} open={panel === "memory"} onClose={() => setPanel(null)} />
     </section>
   );
 }
@@ -704,17 +799,16 @@ function RenameChat({ id, title, onRenamed }: { id: string; title: string; onRen
 }
 
 /** The MCP servers of the chat's running CLI, each with Reconnect (Codex reloads all of them). */
-function McpStatus({ chatId }: { chatId: string }) {
-  const [open, setOpen] = useState(false);
+function McpStatus({ chatId, open, onClose }: { chatId: string; open: boolean; onClose: () => void }) {
   const [servers, setServers] = useState<McpServerStatus[] | null | undefined>(undefined);
   const [status, setStatus] = useState("");
-  const load = () => void api.chatMcpStatus(chatId).then(setServers, (e) => { setServers(null); setStatus(errorMessage(e)); });
+  const load = useCallback(() => void api.chatMcpStatus(chatId).then(setServers, (e) => { setServers(null); setStatus(errorMessage(e)); }), [chatId]);
+  useEffect(() => { if (open) load(); }, [open, load]);
+  const close = () => { setStatus(""); setServers(undefined); onClose(); };
   const reconnect = (name: string) => void api.chatMcpReconnect(chatId, name).then(() => { setStatus(`Reconnecting ${name}…`); load(); }, (e) => setStatus(errorMessage(e)));
   return (
     <>
-      <Button type="button" variant="ghost" size="icon" className={barIcon} aria-label="MCP status" title="MCP servers: their state, and reconnect"
-        onClick={() => { setOpen(true); setStatus(""); setServers(undefined); load(); }}><Plug aria-hidden /></Button>
-      <Dialog.Root open={open} onOpenChange={setOpen}>
+      <Dialog.Root open={open} onOpenChange={(o) => { if (!o) close(); }}>
         <DialogContent title="MCP servers" description="The tools servers this chat's AI uses, as its CLI reports them.">
           {servers === undefined && <p className="text-sm text-muted-foreground">Loading…</p>}
           {servers === null && !status && <p className="text-sm text-muted-foreground">Shown while this chat's AI is running. Send a message first.</p>}
@@ -738,31 +832,27 @@ function McpStatus({ chatId }: { chatId: string }) {
 }
 
 /** The folder's CLAUDE.md / AGENTS.md: instructions and knowledge every chat in that folder reads. */
-function ProjectMemory({ chatId, provider }: { chatId: string; provider: ProviderKind }) {
-  const [open, setOpen] = useState(false);
+function ProjectMemory({ chatId, provider, open, onClose }: { chatId: string; provider: ProviderKind; open: boolean; onClose: () => void }) {
   const [memory, setMemory] = useState<{ file: string; content: string } | null>(null);
   const [draft, setDraft] = useState("");
   const [status, setStatus] = useState("");
   const file = provider === "claudeCode" ? "CLAUDE.md" : "AGENTS.md";
-  const show = () => {
-    setOpen(true);
-    setStatus("");
+  const close = () => { setStatus(""); onClose(); };
+  useEffect(() => {
+    if (!open) return;
     void api.chatMemoryGet(chatId).then((m) => { setMemory(m); setDraft(m.content); }, (e) => setStatus(errorMessage(e)));
-  };
+  }, [open, chatId]);
   const save = () => void api.chatMemorySet(chatId, draft).then((m) => { setMemory(m); setStatus("Saved. New replies in this folder use it."); }, (e) => setStatus(errorMessage(e)));
   return (
     <>
-      <Button type="button" variant="ghost" size="icon" className={barIcon} aria-label="Project memory" title={`Project memory (${file}): shared by every chat in this folder`} onClick={show}>
-        <BookOpen aria-hidden />
-      </Button>
-      <Dialog.Root open={open} onOpenChange={setOpen}>
+      <Dialog.Root open={open} onOpenChange={(o) => { if (!o) close(); }}>
         <DialogContent title="Project memory" description={<>Every chat in this folder reads <code>{memory?.file ?? file}</code>. Write what the AI should always know: the goal, terms, rules or decisions.</>}>
           <textarea aria-label="Project memory" value={draft} onChange={(e) => setDraft(e.target.value)} disabled={!memory} rows={14}
             placeholder={"e.g. This project is the PA & UA dashboard for site ANTAM KOLAKA.\nUse Indonesian. Data comes from the master_data database."}
             className="w-full resize-y rounded-lg border bg-background p-2 font-mono text-xs outline-none focus:border-ring" />
           {status && <p role="status" className="text-xs text-muted-foreground">{status}</p>}
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="ghost" size="sm" onClick={() => setOpen(false)}>Close</Button>
+            <Button type="button" variant="ghost" size="sm" onClick={close}>Close</Button>
             <Button type="button" size="sm" disabled={!memory || draft === memory.content} onClick={save}>Save</Button>
           </div>
         </DialogContent>

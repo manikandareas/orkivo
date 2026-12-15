@@ -85,6 +85,9 @@ pub struct SkillItem {
     pub source: &'static str,
     /// Plugin id or workspace name; None for account Skills.
     pub origin: Option<String>,
+    /// Its `SKILL.md`; stays in the core (Codex invokes a Skill by this path).
+    #[serde(skip)]
+    pub path: PathBuf,
 }
 
 #[derive(Debug, Serialize)]
@@ -199,6 +202,33 @@ pub async fn installed(
         plugins_error,
         skills,
     })
+}
+
+/// The Skills a chat of this account can invoke: the account's and its plugins', plus Claude
+/// Code's project Skills of the chat folder only (other workspaces' are not loaded there).
+pub async fn chat_skills(
+    store: &Store,
+    kind: ProviderKind,
+    config_dir: Option<&str>,
+    folder: Option<&str>,
+) -> Result<Vec<SkillItem>> {
+    let mut skills: Vec<SkillItem> = installed(store, kind, config_dir)
+        .await?
+        .skills
+        .into_iter()
+        .filter(|s| s.source != "project")
+        .collect();
+    if kind == ProviderKind::ClaudeCode
+        && let Some(folder) = folder
+    {
+        let dir = crate::storage::validate_dir(folder)?.join(".claude/skills");
+        let project = tokio::task::spawn_blocking(move || read_skills(&dir, "project", None))
+            .await
+            .map_err(|_| Error::Io("skills task failed".into()))?;
+        skills.extend(project);
+    }
+    skills.truncate(MAX_SKILLS);
+    Ok(skills)
 }
 
 pub async fn available(
@@ -435,6 +465,7 @@ fn read_skills(dir: &Path, source: &'static str, origin: Option<&str>) -> Vec<Sk
                 description: frontmatter(&head, "description:"),
                 source,
                 origin: origin.map(Into::into),
+                path: e.path().join("SKILL.md"),
             })
         })
         .collect();
@@ -483,6 +514,11 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[1].name, "grill-me");
         assert_eq!(got[1].description.as_deref(), Some("Ask hard questions"));
+        assert_eq!(got[1].path, s.join("SKILL.md"));
+        assert!(
+            !serde_json::to_string(&got[1]).unwrap().contains("SKILL.md"),
+            "skill path stays in the core"
+        );
         assert_eq!(
             (
                 got[0].name.as_str(),

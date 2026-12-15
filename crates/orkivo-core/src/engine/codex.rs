@@ -529,10 +529,12 @@ impl Engine {
     /// `None` compacts the thread instead. A message from `steer` joins the running turn
     /// (`turn/steer`): the reply so far and the message are added to the chat, and the rest
     /// streams into `reply`.
+    #[allow(clippy::too_many_arguments)] // one turn's inputs; grouping them adds nothing.
     pub(crate) async fn turn(
         &self,
         chat: &mut Chat,
         text: Option<&str>,
+        skills: &[(String, PathBuf)],
         cancel: &CancellationToken,
         steer: &mut SteerRx,
         reply: &mut Message,
@@ -554,7 +556,7 @@ impl Engine {
         };
         let mut params = mode_params(chat.runtime_mode);
         params["threadId"] = json!(thread);
-        params["input"] = json!([{"type": "text", "text": text}]);
+        params["input"] = turn_input(text, skills);
         params["cwd"] = json!(chat.folder);
         params["summary"] = json!("auto");
         if !chat.model.is_empty() {
@@ -1096,6 +1098,17 @@ async fn refuse(rpc: &Rpc, id: Value, method: &str, _p: &Value) -> Result<()> {
     rpc.respond(id, declined).await
 }
 
+/// `turn/start` input: the text, then each Skill the user picked (`UserInput::Skill`).
+fn turn_input(text: &str, skills: &[(String, PathBuf)]) -> Value {
+    let mut input = vec![json!({"type": "text", "text": text})];
+    input.extend(
+        skills
+            .iter()
+            .map(|(name, path)| json!({"type": "skill", "name": name, "path": path})),
+    );
+    Value::Array(input)
+}
+
 /// `turn/start` approval and sandbox settings for a runtime mode (T3 Code's table).
 fn mode_params(mode: RuntimeMode) -> Value {
     match mode {
@@ -1157,6 +1170,22 @@ mod tests {
     use crate::cli_chat::answer_permission;
     use crate::engine::{replay, wire};
 
+    #[test]
+    fn skills_follow_the_text() {
+        let input = turn_input(
+            "$tdd go",
+            &[("tdd".into(), PathBuf::from("/s/tdd/SKILL.md"))],
+        );
+        assert_eq!(
+            input,
+            json!([
+                {"type": "text", "text": "$tdd go"},
+                {"type": "skill", "name": "tdd", "path": "/s/tdd/SKILL.md"},
+            ])
+        );
+        assert_eq!(turn_input("hi", &[]).as_array().unwrap().len(), 1);
+    }
+
     fn engine(transcript: &'static str) -> (Engine, replay::Server) {
         let (read, write, server) = replay::serve(transcript);
         let (out, inbound) = wire::connect(read, write, CancellationToken::new(), None);
@@ -1197,6 +1226,7 @@ mod tests {
             .turn(
                 chat,
                 Some(text),
+                &[],
                 cancel,
                 &mut steer,
                 &mut reply,
@@ -1410,6 +1440,7 @@ mod tests {
         e.turn(
             &mut c,
             Some("Count from 1 to 60"),
+            &[],
             &CancellationToken::new(),
             &mut steer,
             &mut reply,
@@ -1457,6 +1488,7 @@ mod tests {
         e.turn(
             &mut c,
             None,
+            &[],
             &CancellationToken::new(),
             &mut steer,
             &mut compacted,
@@ -1742,13 +1774,21 @@ mod tests {
                 ..Default::default()
             };
             let mut sent = None;
-            e.turn(c, Some(text), &none, &mut steer, &mut reply, &mut |ev| {
-                if let (Some(t), ChatEvent::Text { .. }, None) = (steer_with, &ev, &sent) {
-                    let (done, rx) = oneshot::channel();
-                    steer_tx.try_send((t.to_owned(), done)).unwrap();
-                    sent = Some(rx);
-                }
-            })
+            e.turn(
+                c,
+                Some(text),
+                &[],
+                &none,
+                &mut steer,
+                &mut reply,
+                &mut |ev| {
+                    if let (Some(t), ChatEvent::Text { .. }, None) = (steer_with, &ev, &sent) {
+                        let (done, rx) = oneshot::channel();
+                        steer_tx.try_send((t.to_owned(), done)).unwrap();
+                        sent = Some(rx);
+                    }
+                },
+            )
             .await
             .unwrap();
             c.messages.push(reply);
@@ -1790,9 +1830,17 @@ mod tests {
         );
 
         let mut compacted = Message::default();
-        e.turn(&mut c, None, &none, &mut steer, &mut compacted, &mut |_| {})
-            .await
-            .unwrap();
+        e.turn(
+            &mut c,
+            None,
+            &[],
+            &none,
+            &mut steer,
+            &mut compacted,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
         assert_eq!(compacted.steps[0].kind, crate::cli_chat::COMPACT_STEP);
         e.set_name(c.session.as_deref().unwrap(), "Orkivo native test")
             .await

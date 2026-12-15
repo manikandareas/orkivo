@@ -1778,6 +1778,27 @@ async fn chat_mcp_reconnect<Rt: tauri::Runtime>(
     Ok(cli_chat::mcp_reconnect(&dir, &id, home.as_deref(), &name).await?)
 }
 
+/// Skills a chat of this account in `folder` can invoke (the composer's `/` menu).
+#[tauri::command]
+async fn chat_skills(
+    store: State<'_, Store>,
+    provider: ProviderKind,
+    account_id: Option<String>,
+    folder: Option<String>,
+) -> R<Vec<inventory::SkillItem>> {
+    let home = account_home(&store, provider, account_id).await?;
+    Ok(inventory::chat_skills(&store, provider, home.as_deref(), folder.as_deref()).await?)
+}
+
+/// Files in the chat folder matching `query`, as paths relative to it (the composer's `@` menu).
+#[tauri::command]
+async fn chat_files(folder: String, query: String) -> R<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(move || cli_chat::find_files(&folder, &query))
+        .await
+        .map_err(|_| orkivo_core::Error::Io("file search failed".into()))?
+        .map_err(Into::into)
+}
+
 /// File picker for chat attachments (the 📎 button); returns absolute paths.
 #[tauri::command]
 async fn chat_pick_files() -> Vec<String> {
@@ -2461,6 +2482,8 @@ fn with_commands<Rt: tauri::Runtime>(builder: tauri::Builder<Rt>) -> tauri::Buil
         chat_memory_get,
         chat_memory_set,
         chat_pick_files,
+        chat_skills,
+        chat_files,
         chat_delete,
         session_branch,
         open_file_preview,

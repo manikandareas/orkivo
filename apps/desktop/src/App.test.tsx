@@ -365,6 +365,10 @@ beforeEach(() => {
         return !document.hasFocus();
       case "chat_pick_files":
         return ["/home/u/notes.txt"];
+      case "chat_skills":
+        return [{ name: "tidy", description: "Tidy the folder", source: "plugin", origin: "tidy@market" }, { name: "compact", description: "A skill named like a command", source: "account", origin: null }];
+      case "chat_files":
+        return ["src/App.tsx"];
       case "chat_steer":
         steerTo?.({ kind: "steer", text: (args as { text: string }).text });
         return null;
@@ -1540,12 +1544,40 @@ test("Chats: Claude Code default login is preselected; the first message starts 
   expect(calls.some((c) => c.cmd === "chat_set_mcp_off")).toBe(false);
   // A model without reasoning levels closes the picker.
   await waitFor(() => expect(pickerOpen()).toBeNull());
-  await user.click(screen.getByRole("button", { name: "MCP on" }));
+  // Settings that are rarely changed are `/` commands; a chip shows only while one is not the default.
+  const box = screen.getByRole("textbox", { name: "Message" });
+  expect(screen.queryByRole("button", { name: /^MCP/ })).toBeNull();
+  await user.type(box, "/mcp{Enter}");
   expect(await screen.findByRole("button", { name: "MCP off" })).toBeVisible();
   expect(calls.find((c) => c.cmd === "chat_set_mcp_off")?.args).toEqual({ id: "c1", off: true });
+  expect(box).toHaveValue("");
+  // `/` lists the account's Skills after the commands; a Skill named like a command is left out.
+  await user.type(box, "/");
+  const menu = await screen.findByRole("listbox", { name: "Commands and skills" });
+  expect(within(menu).getByRole("option", { name: /^\/compact, Summarize/ })).toBeVisible();
+  expect(await within(menu).findByRole("option", { name: "/tidy, Tidy the folder, tidy" })).toBeVisible();
+  expect(within(menu).queryByRole("option", { name: /named like a command/ })).toBeNull();
+  expect(calls.find((c) => c.cmd === "chat_skills")?.args).toMatchObject({ provider: "claudeCode", accountId: null });
+  // Claude Code runs a Skill named at the start of the message.
+  await user.type(box, "ti{Enter}");
+  expect(box).toHaveValue("/tidy ");
+  await user.clear(box);
+  expect(screen.queryByRole("listbox")).toBeNull();
+  // `@` finds files in the chat folder and puts the path in the message.
+  await user.type(box, "see @app");
+  const files = await screen.findByRole("listbox", { name: "Files" });
+  await user.click(await within(files).findByRole("option", { name: "src/App.tsx" }));
+  expect(calls.filter((c) => c.cmd === "chat_files").at(-1)?.args).toMatchObject({ query: "app" });
+  expect(box).toHaveValue("see @src/App.tsx ");
+  // Esc closes the menu without changing the message.
+  await user.clear(box);
+  await user.type(box, "/{Escape}");
+  expect(screen.queryByRole("listbox")).toBeNull();
+  expect(box).toHaveValue("/");
+  await user.clear(box);
   // Claude chats have the same permission modes and Plan as Codex chats.
   expect(screen.getByRole("combobox", { name: "Permissions" })).toHaveValue("approval-required");
-  expect(screen.getByRole("button", { name: "Plan" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Plan" })).toBeNull();
   // No commands left running: no Tasks button.
   expect(screen.queryByRole("button", { name: /^Tasks/ })).toBeNull();
   // The account can be switched in a running chat too, from the same menu, which says what switching does.
@@ -1573,13 +1605,19 @@ test("Chats: Claude Code default login is preselected; the first message starts 
   expect(calls.find((c) => c.cmd === "chat_set_effort")?.args).toEqual({ id: "c1", effort: "high" });
   // Plan: the AI plans first and changes nothing until it is turned off.
   await waitFor(() => expect(pickerOpen()).toBeNull());
-  await user.click(screen.getByRole("button", { name: "Plan" }));
+  await user.type(screen.getByRole("textbox", { name: "Message" }), "/plan{Enter}");
   expect(calls.find((c) => c.cmd === "chat_set_plan")?.args).toEqual({ id: "c1", plan: true });
   expect(await screen.findByRole("button", { name: "Plan", pressed: true })).toBeVisible();
   await waitFor(() => expect(chatRegion().getByRole("button", { name: /^Model:/ })).toHaveAccessibleName(/Codex - default$/));
   await user.keyboard("{Escape}");
   // Project memory edits the folder's CLAUDE.md, shared by every chat there.
-  await user.click(screen.getByRole("button", { name: "Project memory" }));
+  // Codex marks a Skill with `$name`; the message then sends it as a Skill.
+  await user.type(screen.getByRole("textbox", { name: "Message" }), "/ti");
+  await screen.findByRole("option", { name: /^\/tidy/ });
+  await user.keyboard("{Enter}");
+  expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("$tidy ");
+  await user.clear(screen.getByRole("textbox", { name: "Message" }));
+  await user.type(screen.getByRole("textbox", { name: "Message" }), "/memory{Enter}");
   await user.type(await screen.findByRole("textbox", { name: "Project memory" }), "Use metric units.");
   await user.click(screen.getByRole("button", { name: "Save" }));
   expect(calls.find((c) => c.cmd === "chat_memory_set")?.args).toEqual({ id: "c1", content: "Use metric units." });
@@ -1759,10 +1797,10 @@ test("Chats: a message joins the running reply; replies can be forked or gone ba
   await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(3));
   // Compact, MCP status with reconnect, and rename, back in this chat.
   await user.click(screen.getAllByRole("tab").find((t) => t.textContent === "t")!);
-  await user.click(await screen.findByRole("button", { name: "Compact" }));
+  await user.type(await screen.findByRole("textbox", { name: "Message" }), "/compact{Enter}");
   expect(calls.find((c) => c.cmd === "chat_compact")?.args).toMatchObject({ id: "c1" });
   expect(await screen.findByText("Compacted the conversation")).toBeInTheDocument();
-  await user.click(screen.getByRole("button", { name: "MCP status" }));
+  await user.type(screen.getByRole("textbox", { name: "Message" }), "/mcp-status{Enter}");
   const servers = await screen.findByRole("list", { name: "MCP servers" });
   expect(within(servers).getByText("failed")).toBeVisible();
   await user.click(within(servers).getByRole("button", { name: "Reconnect db" }));

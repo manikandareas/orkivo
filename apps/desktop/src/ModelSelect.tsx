@@ -140,7 +140,7 @@ const chip = "flex h-8 min-w-0 items-center gap-1.5 rounded-full px-2.5 text-sm 
  * Who answers, with which model and how much reasoning: one composer chip that opens the picker
  * (accounts in a rail, the account's models with a search, the model's reasoning levels beside).
  */
-export function ModelPicker({ targets, target, model, onTarget, onModel, effort = "", onEffort, accountsDisabled, switchNote, children }: {
+export function ModelPicker({ targets, target, model, onTarget, onModel, effort = "", onEffort, accountsDisabled, switchNote, side = "bottom", children }: {
   targets: { target: ModelTarget; label: string }[];
   target: ModelTarget;
   model: string;
@@ -153,6 +153,8 @@ export function ModelPicker({ targets, target, model, onTarget, onModel, effort 
   accountsDisabled?: boolean;
   /** Shown in the picker's footer: what switching accounts does here. */
   switchNote?: string;
+  /** Where the picker opens; "top" when the composer sits at the bottom of the window. */
+  side?: "top" | "bottom";
   /** Places the chip. */
   children: (chip: ReactNode) => ReactNode;
 }) {
@@ -195,8 +197,8 @@ export function ModelPicker({ targets, target, model, onTarget, onModel, effort 
     {children(trigger)}
     <Popover.Root handle={handle} open={open} onOpenChange={(next) => { setOpen(next); if (!next) setQuery(""); }}>
       <Popover.Portal>
-        {/* Always below the chip: flipping with the space left made it jump between sides. */}
-        <Popover.Positioner side="bottom" align="end" sideOffset={8} collisionPadding={12}
+        {/* Always on `side`: flipping with the space left made it jump between sides. */}
+        <Popover.Positioner side={side} align="end" sideOffset={8} collisionPadding={12}
           collisionAvoidance={{ side: "none", align: "shift", fallbackAxisSide: "none" }} className="z-50">
           <Popover.Popup aria-label="Account and model"
             className="flex max-h-[min(var(--available-height),26rem)] w-[min(var(--available-width),34rem)] flex-col overflow-hidden rounded-xl border bg-popover text-popover-foreground shadow-lg outline-none transition-[opacity,transform] duration-150 data-[ending-style]:scale-95 data-[ending-style]:opacity-0 data-[starting-style]:scale-95 data-[starting-style]:opacity-0">

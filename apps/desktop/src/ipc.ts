@@ -511,6 +511,11 @@ export const api = {
     return invoke<CliChat>("chat_send", { id, text, attachments, onEvent: ch });
   },
   chatPickFiles: () => invoke<string[]>("chat_pick_files"),
+  /** Skills a chat of this account can invoke; `folder` adds Claude Code's project Skills there. */
+  chatSkills: (provider: ProviderKind, accountId: string | null, folder: string | null) =>
+    invoke<Skill[]>("chat_skills", { provider, accountId, folder }),
+  /** Files in `folder` whose path contains `query`, relative to it (at most 50). */
+  chatFiles: (folder: string, query: string) => invoke<string[]>("chat_files", { folder, query }),
   /** `answers` (question → answer) replies to AskUserQuestion. */
   chatPermission: (id: string, allow: boolean, answers?: Record<string, string>) => invoke<void>("chat_permission", { id, allow, answers: answers ?? null }),
   chatStop: (id: string) => invoke<void>("chat_stop", { id }),
