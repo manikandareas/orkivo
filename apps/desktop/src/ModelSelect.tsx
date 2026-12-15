@@ -7,12 +7,14 @@ import { ProviderIcon } from "@/ProviderIcon";
 
 // One request per provider login per page load; the list rarely changes while the app is open.
 const cache = new Map<string, Promise<ModelInfo[]>>();
+// Lists already answered, read synchronously so switching back to a login shows its models at once.
+const loaded = new Map<string, ModelInfo[]>();
 function loadModels(provider: ProviderKind, accountId: string | null) {
   // Each login reports its own list (its plan may offer different models).
   const key = `${provider}:${accountId ?? ""}`;
   let request = cache.get(key);
   if (!request) {
-    request = api.listModels(provider, accountId);
+    request = api.listModels(provider, accountId).then((models) => { loaded.set(key, models); return models; });
     cache.set(key, request);
     request.catch(() => cache.delete(key));
   }
@@ -34,8 +36,8 @@ function useModels(provider: ProviderKind, accountId: string | null) {
     );
     return () => { active = false; };
   }, [provider, accountId, key, attempt]);
-  const current = state.key === key ? state : { key };
-  return { ...current, refresh: () => { cache.delete(key); setState({ key }); setAttempt((n) => n + 1); } };
+  const current = state.key === key ? state : { key, models: loaded.get(key) };
+  return { ...current, refresh: () => { cache.delete(key); loaded.delete(key); setState({ key }); setAttempt((n) => n + 1); } };
 }
 
 /** Confirms the CLI found on PATH again, e.g. after an update replaced the confirmed one. */
